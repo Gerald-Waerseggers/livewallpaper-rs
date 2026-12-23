@@ -1,5 +1,6 @@
 //! The values that Wallpaper Engine gives to shaders by their name, such as the time or where something is.
 
+use crate::audio::Spectrum;
 use crate::scene::math::Matrix;
 use crate::scene::shader::compile::Constant;
 
@@ -175,31 +176,6 @@ impl Engine {
                 | Self::EffectTextureProjection
                 | Self::EffectTextureProjectionInverse
         )
-    }
-}
-
-/// The loudness of the music in bands from low to high, for each side.
-#[derive(Clone, Copy, Debug)]
-pub struct Spectrum {
-    pub bands16: [[f32; 16]; 2],
-    pub bands32: [[f32; 32]; 2],
-    pub bands64: [[f32; 64]; 2],
-}
-
-impl Default for Spectrum {
-    fn default() -> Self {
-        Self { bands16: [[0.0; 16]; 2], bands32: [[0.0; 32]; 2], bands64: [[0.0; 64]; 2] }
-    }
-}
-
-impl Spectrum {
-    pub fn side(&self, bands: usize, right: bool) -> &[f32] {
-        let side = usize::from(right);
-        match bands {
-            16 => &self.bands16[side],
-            32 => &self.bands32[side],
-            _ => &self.bands64[side],
-        }
     }
 }
 

@@ -2,11 +2,12 @@
 
 use super::Storage;
 use super::value::Js;
+use crate::audio::Spectrum;
 use crate::scene::files::Files;
 use crate::scene::math::Matrix;
 use crate::scene::media;
 use crate::scene::object::{General, Object, Playback};
-use crate::scene::render::engine::{Frame, Spectrum};
+use crate::scene::render::engine::Frame;
 use crate::scene::value::Value;
 use crate::scene::world::{PassPlace, Place, Request, World};
 use rquickjs::prelude::{Func, List, Rest};

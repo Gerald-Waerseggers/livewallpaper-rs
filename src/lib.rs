@@ -1,5 +1,6 @@
 //! Plays live wallpapers from the Steam Workshop on the Windows desktop.
 
+pub mod audio;
 pub mod builtin;
 pub mod desktop;
 pub mod display;
