@@ -64,6 +64,8 @@ impl<const N: usize> Property for [f32; N] {
 macro_rules! properties {
     ($type:ident { $($name:literal => $field:ident),* $(,)? }) => {
         impl $type {
+            pub const NAMES: &'static [&'static str] = &[$($name),*];
+
             /// Changes a property by its name. Says whether there is such a property.
             pub fn set(&mut self, name: &str, value: &Value) -> bool {
                 match name {
@@ -258,7 +260,15 @@ pub struct Object {
     pub parallax_depth: [f32; 2],
     /// Whether the object keeps clicks from what is behind it.
     pub solid: bool,
+    /// Whether clicks also reach what is behind the object, although it takes them itself.
+    pub keeps_clicks: bool,
     pub kind: Kind,
+    /// What plays in the object, as far as that is known already.
+    pub playback: Option<Box<Playback>>,
+    /// How far the animations of a puppet are, one for each of its animation layers.
+    pub players: Vec<Playback>,
+    /// Whether a script removed the object from the scene.
+    pub removed: bool,
     /// Where the object is, together with everything that it is fixed to. Worked out for each frame.
     pub matrix: Matrix,
     /// Whether the object and everything that it is fixed to are visible.
@@ -292,7 +302,11 @@ impl Default for Object {
             visible: true,
             parallax_depth: [1.0; 2],
             solid: false,
+            keeps_clicks: false,
             kind: Kind::Group,
+            playback: None,
+            players: Vec::new(),
+            removed: false,
             matrix: Matrix::IDENTITY,
             shown: true,
         }
@@ -300,18 +314,103 @@ impl Default for Object {
 }
 
 properties!(Object {
+    "name" => name,
     "origin" => origin,
     "angles" => angles,
     "scale" => scale,
     "visible" => visible,
     "parallaxDepth" => parallax_depth,
     "solid" => solid,
+    "disablepropagation" => keeps_clicks,
     "attachment" => attachment,
 });
+
+/// The frames of an animated texture, a video, a sound or a system of particles, and how far it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Playback {
+    pub medium: Medium,
+    pub playing: bool,
+    pub rate: f32,
+    pub looped: bool,
+    pub seconds: f32,
+    /// Zero as long as nobody knows.
+    pub duration: f32,
+    /// When each frame of a texture begins.
+    pub frames: Vec<f32>,
+    /// Whether it came to its end since the last frame of the scene.
+    pub ended: bool,
+    /// Counts how often a script went to another place, so that a player notices.
+    pub jumps: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Medium {
+    Frames,
+    Video,
+    Sound,
+    Particles,
+}
+
+impl Playback {
+    pub fn new(medium: Medium) -> Self {
+        Self {
+            medium,
+            playing: true,
+            rate: 1.0,
+            looped: true,
+            seconds: 0.0,
+            duration: 0.0,
+            frames: Vec::new(),
+            ended: false,
+            jumps: 0,
+        }
+    }
+
+    pub fn advance(&mut self, seconds: f32) {
+        self.ended = false;
+        if !self.playing || self.duration <= 0.0 {
+            return;
+        }
+        let next = self.seconds + seconds * self.rate;
+        self.ended = !(0.0..self.duration).contains(&next);
+        self.seconds = if self.looped { next.rem_euclid(self.duration) } else { next.clamp(0.0, self.duration) };
+        self.playing = self.looped || !self.ended;
+    }
+
+    /// The number of the frame that is shown.
+    pub fn frame(&self) -> usize {
+        self.frames.partition_point(|&start| start <= self.seconds).saturating_sub(1)
+    }
+
+    pub fn go_to(&mut self, seconds: f32) {
+        self.seconds = seconds.clamp(0.0, self.duration.max(0.0));
+        self.jumps += 1;
+    }
+
+    /// Goes on, or starts again after the end.
+    pub fn play(&mut self) {
+        if !self.looped && self.duration > 0.0 && self.seconds >= self.duration {
+            self.go_to(0.0);
+        }
+        self.playing = true;
+    }
+
+    pub fn stop(&mut self) {
+        self.playing = false;
+        self.go_to(0.0);
+    }
+
+    pub fn go_to_frame(&mut self, frame: usize) {
+        if let Some(&start) = self.frames.get(frame) {
+            self.go_to(start);
+        }
+    }
+}
 
 /// What pictures and texts have in common.
 #[derive(Clone, Debug)]
 pub struct Look {
+    /// Negative as long as only the picture says how large the layer is.
     pub size: [f32; 2],
     pub color: [f32; 3],
     pub alpha: f32,
@@ -330,7 +429,7 @@ pub struct Look {
 impl Default for Look {
     fn default() -> Self {
         Self {
-            size: [0.0; 2],
+            size: [-1.0; 2],
             color: [1.0; 3],
             alpha: 1.0,
             brightness: 1.0,
@@ -362,7 +461,7 @@ properties!(Look {
 impl Look {
     /// How far the middle of the layer is from its origin.
     pub fn offset(&self) -> [f32; 2] {
-        let [width, height] = self.size;
+        let [width, height] = self.size.map(|side| side.max(0.0));
         let has = |side: &str| self.alignment.contains(side);
         let part = |low: bool, high: bool| f32::from(u8::from(low)) / 2.0 - f32::from(u8::from(high)) / 2.0;
         [width * part(has("left"), has("right")), height * part(has("bottom"), has("top"))]
@@ -450,7 +549,7 @@ pub struct Text {
     pub limit_width: bool,
     pub max_width: f32,
     pub ellipsis: bool,
-    pub padding: f32,
+    pub padding: [f32; 2],
     pub spacing: [f32; 2],
     pub background: bool,
     pub background_color: [f32; 3],
@@ -750,6 +849,14 @@ impl Object {
         match &mut self.kind {
             Kind::Image(image) => Some(&mut image.animation_layers),
             Kind::Model(model) => Some(&mut model.animation_layers),
+            _ => None,
+        }
+    }
+
+    pub fn animation_layers(&self) -> Option<&Vec<AnimationLayer>> {
+        match &self.kind {
+            Kind::Image(image) => Some(&image.animation_layers),
+            Kind::Model(model) => Some(&model.animation_layers),
             _ => None,
         }
     }

@@ -15,7 +15,8 @@ use crate::gpu::Gpu;
 use crate::scene::files::Files;
 use crate::scene::material::{Blending, Effect, EffectPass, Material, Model, UserTexture};
 use crate::scene::math::Matrix;
-use crate::scene::object::{self, Look};
+use crate::scene::media;
+use crate::scene::object::{self, Look, Object};
 use crate::scene::shader::program::Combos;
 use crate::scene::value::Value;
 use crate::scene::world::{PassPlace, Place, World};
@@ -196,7 +197,8 @@ impl Loader<'_> {
         pass.color_write = material.color_write;
         for (name, setting) in &material.constants {
             let place = Place::Constant { object: owner.object, pass: owner.place, name: name.clone() };
-            let value = world.settle(place, setting.clone());
+            // Values that can change have been found before.
+            let value = world.get(&place).unwrap_or_else(|| world.settle(place, setting.clone()));
             if !value.is_none() {
                 pass.set(name, &value);
             }
@@ -586,14 +588,6 @@ enum Base {
     Screen,
 }
 
-/// The frame that an animated texture shows.
-pub struct Sprite {
-    pub texture: Arc<Texture>,
-    pub seconds: f32,
-    pub rate: f32,
-    pub playing: bool,
-}
-
 /// What the drawing of a layer consists of at the moment.
 #[derive(Default, PartialEq)]
 struct Plan {
@@ -625,7 +619,8 @@ pub struct Layer {
     /// The same, for a texture with a border that does not belong to the picture.
     padded: Mesh,
     end: [f32; 2],
-    pub sprite: Option<Sprite>,
+    /// An animated texture, and the frame of it that is shown.
+    sprite: Option<(Arc<Texture>, usize)>,
     plan: Plan,
     /// The number of steps at the beginning that make the same picture as before. The first picture is one of them.
     steady: usize,
@@ -655,6 +650,12 @@ impl Layer {
             _ => None,
         };
         let animated = texture.as_ref().is_some_and(|texture| !texture.frames.is_empty());
+        if let Some(texture) = &texture
+            && world.objects[object].playback.is_none()
+        {
+            let playback = media::frames(texture.frames.iter().map(|frame| frame.seconds));
+            world.objects[object].playback = playback.map(Box::new);
+        }
         let kind = match (model.fullscreen, model.passthrough) {
             (true, _) => Base::Screen,
             (_, true) => Base::Behind,
@@ -665,13 +666,13 @@ impl Layer {
             Some(size) => size,
             None => [texture.resolution[2], texture.resolution[3]],
         });
-        let mut rectangle = world.objects[object].look().map_or([0.0; 2], |look| look.size);
+        let mut rectangle = image.look.size;
         let area = world.size.unwrap_or(loader.screen);
         if kind == Base::Screen {
             rectangle = loader.screen;
         } else if model.project {
             rectangle = area;
-        } else if rectangle[0] <= 0.0 || rectangle[1] <= 0.0 {
+        } else if rectangle[0] < 0.0 || rectangle[1] < 0.0 {
             rectangle = model.size.or(picture).unwrap_or(area);
         }
         if let Some(look) = world.objects[object].look_mut() {
@@ -742,12 +743,7 @@ impl Layer {
             mesh: Mesh::rectangle(gpu, rectangle, [1.0; 2])?,
             padded: Mesh::rectangle(gpu, rectangle, end)?,
             end,
-            sprite: texture.filter(|_| animated).map(|texture| Sprite {
-                texture,
-                seconds: 0.0,
-                rate: 1.0,
-                playing: true,
-            }),
+            sprite: texture.filter(|_| animated).map(|texture| (texture, 0)),
             plan: Plan::default(),
             steady: 0,
             kept: None,
@@ -809,16 +805,12 @@ impl Layer {
         passes.into_iter().nth(place.pass)
     }
 
-    /// Lets an animated texture go on.
-    pub fn advance(&mut self, seconds: f32) {
-        if let Some(sprite) = self.sprite.as_mut().filter(|sprite| sprite.playing) {
-            sprite.seconds += seconds * sprite.rate;
-        }
-    }
-
     fn resize(&mut self, gpu: &Gpu, size: [f32; 2]) -> Result<()> {
-        if self.rectangle != size && size[0] > 0.0 && size[1] > 0.0 && self.kind != Base::Screen {
-            self.rectangle = size;
+        if self.rectangle == size || self.kind == Base::Screen {
+            return Ok(());
+        }
+        self.rectangle = size;
+        if !self.is_empty() {
             self.mesh = Mesh::rectangle(gpu, size, [1.0; 2])?;
             self.padded = Mesh::rectangle(gpu, size, self.end)?;
             self.fit = fit(size);
@@ -826,9 +818,9 @@ impl Layer {
         Ok(())
     }
 
-    /// Whether there is nothing to draw because the layer only shows what is there already.
+    /// Whether there is nothing to draw because the layer has no size, or only shows what is there already.
     fn is_empty(&self) -> bool {
-        self.kind != Base::Own && self.plan.active.is_empty()
+        self.rectangle.iter().any(|&side| side <= 0.0) || (self.kind != Base::Own && self.plan.active.is_empty())
     }
 
     /// Works out what the layer looks like in this frame. Says whether that differs from the frame before.
@@ -836,11 +828,12 @@ impl Layer {
     pub fn prepare(
         &mut self,
         scope: &Scope,
+        object: &Object,
         look: &Look,
-        effects: &[object::Effect],
         placement: Placement,
         behind: bool,
     ) -> Result<bool> {
+        let effects = object.effects();
         self.resize(&scope.painter.gpu, look.size)?;
         // A layer for the whole screen is always there, whatever the scene says about its place.
         let placement = match self.kind {
@@ -856,8 +849,11 @@ impl Layer {
             brightness: look.brightness,
             ..Drawn::default()
         };
-        if let Some(sprite) = &self.sprite {
-            (drawn.rotation, drawn.translation) = sprite.texture.place(sprite.texture.frame_at(sprite.seconds));
+        let mut turned = false;
+        if let Some((texture, shown)) = &mut self.sprite {
+            let frame = object.playback.as_ref().map_or(0, |playback| playback.frame());
+            turned = std::mem::replace(shown, frame) != frame;
+            (drawn.rotation, drawn.translation) = texture.place(*shown);
         }
 
         let on =
@@ -887,7 +883,7 @@ impl Layer {
             };
             self.base.pass.blending = if direct { self.blending } else { Blending::Normal };
             let news = News { previous: false, behind, buffers: &[], nominal: self.nominal };
-            changed |= self.base.prepare(scope, &mut drawn, &news);
+            changed |= self.base.prepare(scope, &mut drawn, &news) | turned;
         }
         if !changed {
             self.steady = 1;
@@ -927,10 +923,8 @@ impl Layer {
         if self.is_empty() || (!shown && !self.wanted) {
             return Ok(());
         }
-        let image = self.sprite.as_ref().map_or(0, |sprite| {
-            let frame = sprite.texture.frame_at(sprite.seconds);
-            sprite.texture.frames.get(frame).map_or(0, |frame| frame.image)
-        });
+        let image = self.sprite.as_ref().and_then(|(texture, shown)| texture.frames.get(*shown));
+        let image = image.map_or(0, |frame| frame.image);
         // The shader looks for the frame itself, so it wants to have the corners of the whole texture.
         let base_mesh = match self.kind {
             Base::Screen => &scope.painter.everything,

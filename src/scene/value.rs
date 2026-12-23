@@ -62,7 +62,7 @@ impl Value {
             Self::Bool(value) => *value,
             Self::Number(value) => *value != 0.0,
             Self::Vector(vector) => vector.parts.iter().any(|&part| part != 0.0),
-            Self::Text(text) => !matches!(text.as_str(), "" | "0" | "false"),
+            Self::Text(text) => !matches!(text.as_str(), "" | "0" | "false" | "disabled"),
         }
     }
 
@@ -107,6 +107,18 @@ impl Value {
             1 => vector.parts[0],
             _ => vector.parts.get(index).copied().unwrap_or_default(),
         })
+    }
+
+    /// Turns a text such as "1 0.5 0" into numbers, so that scripts get them in this form.
+    pub fn unpacked(self) -> Self {
+        match &self {
+            Self::Text(text) => match Vector::parse(text) {
+                Some(vector) if vector.count == 1 => Self::Number(f64::from(vector.parts[0])),
+                Some(vector) => Self::Vector(vector),
+                None => self,
+            },
+            _ => self,
+        }
     }
 
     pub fn as_text(&self) -> String {

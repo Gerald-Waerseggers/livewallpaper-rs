@@ -13,14 +13,17 @@ use crate::scene::files::Files;
 use crate::scene::material::Model;
 use crate::scene::math::Matrix;
 use crate::scene::object::Kind;
+use crate::scene::script::{Scripts, Storage};
 use crate::scene::shader::program::Combos;
 use crate::scene::value::Value;
 use crate::scene::world::World;
+use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 
 /// Where a scene and everything it needs can be found.
 pub struct Source {
@@ -33,6 +36,10 @@ pub struct Source {
     /// The number in the Workshop.
     pub project: u64,
     pub properties: BTreeMap<String, Value>,
+    /// The properties with programs or pages that a click opens. Scripts see them in a form of their own.
+    pub shortcuts: Vec<String>,
+    /// What the scripts kept from the last time.
+    pub storage: Storage,
 }
 
 /// How an object is drawn.
@@ -48,9 +55,11 @@ pub struct Scene {
     painter: Painter,
     library: Library,
     pool: Rc<Pool>,
-    files: Files,
+    files: Rc<Files>,
     known: Known,
     pub world: World,
+    scripts: Option<Scripts>,
+    shortcuts: Vec<String>,
     things: Vec<Thing>,
     combos: Combos,
     size: [u32; 2],
@@ -63,6 +72,8 @@ pub struct Scene {
     /// The objects that were drawn the last time, and the color behind them.
     drawn: (Vec<usize>, [f32; 3]),
     seconds: f64,
+    /// Where the mouse is in the scene.
+    cursor: [f32; 2],
     /// Everything that could not be loaded.
     pub problems: Vec<String>,
 }
@@ -70,7 +81,7 @@ pub struct Scene {
 impl Scene {
     /// Loads a scene for an output with a certain size in pixels.
     pub fn open(gpu: &Gpu, source: Source, size: [u32; 2]) -> Result<Self> {
-        let files = Files::new(&source.scene, &source.assets)?;
+        let files = Rc::new(Files::new(&source.scene, &source.assets)?);
         let main = main_file(&source.scene, &files)?;
         let json = files.json(&main)?;
         let mut world = World::load(&json, source.properties)?;
@@ -84,12 +95,19 @@ impl Scene {
             combos.insert("HDR".to_owned(), 1);
         }
         let library = Library::new(gpu, source.cache, source.project);
+        let mut scripts = None;
+        if world.scripted {
+            let new = Scripts::new(files.clone(), source.storage);
+            scripts = new.map_err(|error| problems.push(error)).ok();
+        }
         let mut scene = Self {
             painter: Painter::new(gpu)?,
             library,
             pool: Pool::new(gpu),
             known: Known::default(),
-            things: world.objects.iter().map(|_| Thing::Waiting).collect(),
+            things: Vec::new(),
+            scripts,
+            shortcuts: source.shortcuts,
             combos,
             size,
             format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -99,12 +117,14 @@ impl Scene {
             wanted: HashSet::new(),
             drawn: Default::default(),
             seconds: 0.0,
+            cursor: [0.0; 2],
             problems: Vec::new(),
             files,
             world,
         };
         scene.find_wanted();
-        scene.load_shown();
+        scene.start_scripts();
+        scene.advance(0.0);
         problems.append(&mut scene.problems);
         scene.problems = problems;
         Ok(scene)
@@ -124,8 +144,47 @@ impl Scene {
         }
     }
 
+    fn start_scripts(&mut self) {
+        let properties = self.describe(self.world.properties.iter());
+        if let Some(scripts) = &mut self.scripts {
+            scripts.apply_properties(&mut self.world, properties.clone(), properties);
+            scripts.event(&mut self.world, "applyGeneralSettings", r#"{"language":"en-us"}"#.to_owned());
+        }
+    }
+
+    /// Writes properties in the form in which scripts get them.
+    fn describe<'a>(&self, properties: impl Iterator<Item = (&'a String, &'a Value)>) -> String {
+        let one = |(name, value): (&'a String, &'a Value)| {
+            let json = match value {
+                Value::None => json!({ "value": null }),
+                Value::Bool(value) => json!({ "value": value }),
+                Value::Number(value) => json!({ "value": value }),
+                Value::Vector(_) => json!({ "type": "color", "value": value.as_text() }),
+                Value::Text(file) if self.shortcuts.contains(name) => {
+                    json!({ "type": "usershortcut", "isbound": !file.is_empty(), "commandtype": "file", "file": file })
+                }
+                Value::Text(value) => json!({ "value": value }),
+            };
+            (name.clone(), json)
+        };
+        serde_json::Value::Object(properties.map(one).collect()).to_string()
+    }
+
+    /// Changes properties that the user can set.
+    pub fn set_properties(&mut self, changed: &BTreeMap<String, Value>) {
+        for (name, value) in changed {
+            self.world.set_property(name, value.clone());
+        }
+        let (changed, all) = (self.describe(changed.iter()), self.describe(self.world.properties.iter()));
+        if let Some(scripts) = &mut self.scripts {
+            scripts.apply_properties(&mut self.world, changed, all);
+        }
+    }
+
     /// Loads everything that is shown and has not been loaded yet.
     fn load_shown(&mut self) {
+        // Scripts can add objects at any time.
+        self.things.resize_with(self.world.objects.len(), || Thing::Waiting);
         let is_wanted = |id: i64| self.wanted.contains(&id);
         let missing = self.things.iter().zip(&self.world.objects).enumerate();
         let missing = missing
@@ -162,6 +221,7 @@ impl Scene {
             }
         });
         problems.extend(errors);
+        // The new layers have all of these values already.
         world.changes.clear();
     }
 
@@ -179,19 +239,25 @@ impl Scene {
         self.seconds += f64::from(seconds);
         self.frame.time = self.seconds as f32;
         self.frame.frame_time = seconds;
+        self.frame.daytime = daytime();
+        self.look();
         self.world.animate(seconds);
-        for thing in &mut self.things {
-            if let Thing::Layer(layer) = thing {
-                layer.advance(seconds);
-            }
+        if let Some(scripts) = &mut self.scripts {
+            scripts.tick(&mut self.world, &self.frame, self.cursor);
+            self.problems.extend(scripts.messages());
         }
         self.world.arrange();
         for change in std::mem::take(&mut self.world.changes) {
-            if let Thing::Layer(layer) = &mut self.things[change.object] {
+            if let Some(Thing::Layer(layer)) = self.things.get_mut(change.object) {
                 layer.set(change.pass, &change.name, &change.value);
             }
         }
         self.load_shown();
+    }
+
+    /// What the scripts want to keep for the next time, if that changed.
+    pub fn storage(&self) -> Option<Storage> {
+        self.scripts.as_ref()?.storage()
     }
 
     /// Works out how the scene is seen.
@@ -238,7 +304,7 @@ impl Scene {
             let [x, y] = look.offset();
             let placement =
                 Placement { model: Matrix::moved([x, y, 0.0]) * object.matrix, view_projection: frame.view_projection };
-            match layer.prepare(&scope, look, object.effects(), placement, changed) {
+            match layer.prepare(&scope, object, look, placement, changed) {
                 Ok(new) => changed |= new && object.shown,
                 Err(error) => errors.push(error),
             }
@@ -270,6 +336,13 @@ impl Scene {
         pool.end_frame();
         self.problems.extend(errors);
     }
+}
+
+/// The time of day from 0 to 1.
+fn daytime() -> f32 {
+    let now = unsafe { GetLocalTime() };
+    let seconds = [now.wHour, now.wMinute, now.wSecond].into_iter().fold(0, |sum, part| sum * 60 + u32::from(part));
+    (seconds as f32 + f32::from(now.wMilliseconds) / 1000.0) / 86400.0
 }
 
 /// The name of the file that describes the scene.

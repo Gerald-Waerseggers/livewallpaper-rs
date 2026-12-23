@@ -1,6 +1,8 @@
 //! Draws a scene without showing it, and saves the picture.
 //!
 //! `cargo run --release --example screenshot -- <scene> <picture.png> [--size 1920x1080] [--time 5] [--set name=value]`
+//!
+//! `--only 12,15` draws nothing but the layers with these numbers.
 
 use livewallpaper_rs::gpu::Gpu;
 use livewallpaper_rs::picture::Picture;
@@ -15,6 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 fn main() -> Result<(), String> {
     let mut names = Vec::new();
     let (mut size, mut time, mut properties) = ([1920, 1080], 5.0, BTreeMap::new());
+    let mut only: Option<Vec<i64>> = None;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
@@ -25,6 +28,7 @@ fn main() -> Result<(), String> {
                 size = [width, height].map(|side| side.parse().unwrap_or(1080));
             }
             "--time" => time = value()?.parse::<f32>().map_err(|error| error.to_string())?,
+            "--only" => only = Some(value()?.split(',').filter_map(|id| id.parse().ok()).collect()),
             "--set" => {
                 let value = value()?;
                 let (name, value) = value.split_once('=').ok_or("a property looks like name=value")?;
@@ -41,14 +45,20 @@ fn main() -> Result<(), String> {
     let mut all = project.defaults();
     all.extend(properties);
     let source = Source {
-        scene: project.file.ok_or("this is only a preset")?,
+        scene: project.file.clone().ok_or("this is only a preset")?,
         assets,
         cache: Some("target/shaders".into()),
         project: project.id,
         properties: all,
+        shortcuts: project.shortcuts(),
+        storage: Default::default(),
     };
     let mut scene = Scene::open(&gpu, source, size)?;
     println!("loaded in {:?}", start.elapsed());
+    if let Some(only) = only {
+        let objects = &scene.world.objects;
+        scene.world.order.retain(|&index| only.contains(&objects[index].id));
+    }
     let surface =
         gpu.surface(size[0], size[1], DXGI_FORMAT_R8G8B8A8_UNORM, false).map_err(|error| error.to_string())?;
     let (mut drawn, frames) = (0, (time * 30.0) as usize);

@@ -151,6 +151,12 @@ impl Project {
         }
     }
 
+    /// The names of the properties with programs or pages that a click on the wallpaper opens.
+    pub fn shortcuts(&self) -> Vec<String> {
+        let shortcuts = self.properties.iter().filter(|property| property.control == Control::Shortcut);
+        shortcuts.map(|property| property.name.clone()).collect()
+    }
+
     /// The values that all properties have as long as the user changes nothing.
     pub fn defaults(&self) -> BTreeMap<String, Value> {
         let given = self.properties.iter().filter(|property| !property.default.is_none());
@@ -191,7 +197,7 @@ impl Property {
                 let control = Control::Slider { min: number("min", 0.0), max: number("max", 100.0), step, precision };
                 (control, Value::Number(value.as_number()))
             }
-            "color" => (Control::Color, value),
+            "color" => (Control::Color, value.unpacked()),
             "combo" => {
                 let options = json["options"].as_array().into_iter().flatten();
                 let text = |json: &Json| Value::from_json(json).as_text();
@@ -212,6 +218,17 @@ impl Property {
             default,
             condition: json["condition"].as_str().unwrap_or_default().to_owned(),
             order: json["order"].as_i64().unwrap_or_default(),
+        }
+    }
+
+    /// Turns a value that was saved somewhere into the form that the property has.
+    pub fn convert(&self, value: &Value) -> Value {
+        match &self.control {
+            Control::Check => Value::Bool(value.as_bool()),
+            Control::Slider { .. } => Value::Number(value.as_number()),
+            Control::Color => value.clone().unpacked(),
+            Control::Label | Control::Group => Value::None,
+            _ => Value::Text(value.as_text()),
         }
     }
 

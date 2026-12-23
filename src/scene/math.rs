@@ -118,6 +118,20 @@ impl Matrix {
         std::array::from_fn(|column| x * self.0[0][column] + y * self.0[1][column] + z * self.0[2][column])
     }
 
+    /// Takes the matrix apart into the values that [`Matrix::placed`] takes.
+    pub fn parts(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let row = |index: usize| [self.0[index][0], self.0[index][1], self.0[index][2]];
+        let mut scale = [0, 1, 2].map(|index| length(row(index)));
+        if dot(cross(row(0), row(1)), row(2)) < 0.0 {
+            scale[0] = -scale[0];
+        }
+        let part = |line: usize, column: usize| match scale[line] {
+            0.0 => f32::from(u8::from(line == column)),
+            scale => self.0[line][column] / scale,
+        };
+        (self.origin(), angles(part), scale)
+    }
+
     pub fn origin(&self) -> [f32; 3] {
         [self.0[3][0], self.0[3][1], self.0[3][2]]
     }
@@ -132,6 +146,16 @@ impl Mul for Matrix {
             std::array::from_fn(|column| (0..4).map(|index| self.0[row][index] * other.0[index][column]).sum())
         }))
     }
+}
+
+/// The angles of a matrix that only turns, given by its parts.
+fn angles(part: impl Fn(usize, usize) -> f32) -> [f32; 3] {
+    let y = -part(0, 2).clamp(-1.0, 1.0).asin();
+    if part(0, 2).abs() > 0.99999 {
+        // The other two axes are the same one now.
+        return [-part(2, 1).atan2(part(1, 1)), y, 0.0];
+    }
+    [part(1, 2).atan2(part(2, 2)), y, part(0, 1).atan2(part(0, 0))]
 }
 
 pub fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -188,6 +212,18 @@ mod tests {
         let steps =
             Matrix::scaled([2.0, 1.0, 1.0]) * Matrix::turned([0.0, 0.0, FRAC_PI_2]) * Matrix::moved([10.0, 0.0, 0.0]);
         close(steps.project([1.0, 3.0, 0.5]), placed.project([1.0, 3.0, 0.5]));
+    }
+
+    #[test]
+    fn comes_apart() {
+        let (origin, angles, scale) = ([1.0, 2.0, 3.0], [0.4, -0.7, 2.5], [2.0, 0.5, 3.0]);
+        let parts = Matrix::placed(origin, angles, scale).parts();
+        close(parts.0, origin);
+        close(parts.1, angles);
+        close(parts.2, scale);
+        let steep = Matrix::turned([0.3, FRAC_PI_2, 0.2]);
+        let again = Matrix::turned(steep.parts().1);
+        close(again.project([1.0, 2.0, 3.0]), steep.project([1.0, 2.0, 3.0]));
     }
 
     #[test]
