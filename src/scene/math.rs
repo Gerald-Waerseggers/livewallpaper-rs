@@ -6,6 +6,12 @@ use std::ops::Mul;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Matrix(pub [[f32; 4]; 4]);
 
+impl Default for Matrix {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 impl Matrix {
     pub const IDENTITY: Self =
         Self([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);

@@ -362,9 +362,9 @@ impl Host {
             "description" => |host, layer: i32| {
                 host.world.borrow().description(layer as usize).map(serde_json::Value::to_string).unwrap_or_default()
             },
-            "activeCamera" => |host| number(host.world.borrow().active_camera),
+            "activeCamera" => |host| number(host.world.borrow().active_camera()),
             "setActiveCamera" => |host, layer: i32| {
-                host.world.borrow_mut().active_camera = usize::try_from(layer).ok();
+                host.world.borrow_mut().chosen_camera = usize::try_from(layer).ok();
                 true
             },
             "view" => |host| {

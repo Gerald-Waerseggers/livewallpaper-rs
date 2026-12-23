@@ -1,9 +1,11 @@
 //! Draws scenes with Direct3D.
 
+pub mod camera;
 pub mod canvas;
 pub mod chain;
 pub mod engine;
 pub mod layer;
+pub mod mouse;
 pub mod pass;
 pub mod pipeline;
 pub mod pool;

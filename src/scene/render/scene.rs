@@ -1,19 +1,22 @@
 //! Plays a scene.
 
+use super::camera::Camera;
 use super::canvas::Canvas;
 use super::chain::{Choices, Loader, Placement, Scope, Shared};
 use super::engine::Frame;
 use super::layer::Layer;
+use super::mouse::{Mouse, Pointer};
 use super::pass::Painter;
 use super::pipeline::Library;
 use super::pool::Pool;
 use super::texture::{Known, with_textures};
 use crate::Result;
+use crate::builtin::Builtin;
 use crate::gpu::{Gpu, Surface};
 use crate::scene::files::Files;
 use crate::scene::material::Model;
 use crate::scene::math::Matrix;
-use crate::scene::object::Kind;
+use crate::scene::object::{Kind, Look};
 use crate::scene::script::{Scripts, Storage};
 use crate::scene::shader::program::Combos;
 use crate::scene::text::Fonts;
@@ -76,8 +79,10 @@ pub struct Scene {
     /// What was drawn the last time, and the color behind everything.
     drawn: (Vec<Turn>, [f32; 3]),
     seconds: f64,
-    /// Where the mouse is in the scene.
-    cursor: [f32; 2],
+    builtin: Builtin,
+    camera: Camera,
+    pointer: Pointer,
+    mouse: Mouse,
     /// Everything that could not be loaded.
     pub problems: Vec<String>,
 }
@@ -104,6 +109,7 @@ impl Scene {
             let new = Scripts::new(files.clone(), source.storage);
             scripts = new.map_err(|error| problems.push(error)).ok();
         }
+        let camera = Camera::load(&files, &json["camera"]["paths"], &mut problems);
         let mut scene = Self {
             painter: Painter::new(gpu)?,
             library,
@@ -122,7 +128,10 @@ impl Scene {
             wanted: HashSet::new(),
             drawn: Default::default(),
             seconds: 0.0,
-            cursor: [0.0; 2],
+            builtin: Builtin::read(&world.properties),
+            camera,
+            pointer: Pointer::default(),
+            mouse: Mouse::default(),
             problems: Vec::new(),
             files,
             world,
@@ -180,6 +189,7 @@ impl Scene {
         for (name, value) in changed {
             self.world.set_property(name, value.clone());
         }
+        self.builtin = Builtin::read(&self.world.properties);
         let (changed, all) = (self.describe(changed.iter()), self.describe(self.world.properties.iter()));
         if let Some(scripts) = &mut self.scripts {
             scripts.apply_properties(&mut self.world, changed, all);
@@ -232,23 +242,38 @@ impl Scene {
 
     /// The number of pixels for one unit of the scene.
     fn scale(&self) -> f32 {
-        let [width, height] = self.size.map(|side| side as f32);
+        let screen = self.size.map(|side| side as f32);
         match self.world.size {
-            Some(size) => (width / size[0]).max(height / size[1]),
+            Some(size) => {
+                let [left, bottom, right, top] = self.builtin.fit.edges(size, screen);
+                (screen[0] / (right - left)).max(screen[1] / (top - bottom))
+            }
             None => 1.0,
         }
+    }
+
+    /// Says what the mouse does. The scene follows it with the next step.
+    pub fn point(&mut self, pointer: Pointer) {
+        self.pointer = pointer;
     }
 
     /// Lets the scene go on by a time in seconds.
     pub fn advance(&mut self, seconds: f32) {
         self.seconds += f64::from(seconds);
-        self.frame.time = self.seconds as f32;
-        self.frame.frame_time = seconds;
-        self.frame.daytime = daytime();
+        let frame = &mut self.frame;
+        (frame.time, frame.frame_time, frame.daytime) = (self.seconds as f32, seconds, daytime());
+        frame.pointer_last = frame.pointer;
+        (frame.pointer, frame.pointer_down) = (self.pointer.place, self.pointer.pressed);
+        self.camera.advance(&self.world, seconds, frame.time, self.pointer.place, self.builtin.parallax);
         self.look();
         self.world.animate(seconds);
         if let Some(scripts) = &mut self.scripts {
-            scripts.tick(&mut self.world, &self.frame, self.cursor);
+            let [x, y] = self.pointer.place;
+            let [x, y, _] = self.frame.view_projection.inverse().project([x * 2.0 - 1.0, 1.0 - y * 2.0, 0.5]);
+            let (camera, frame) = (&self.camera, &self.frame);
+            let view = |world: &World, index: usize| place(world, camera, frame, index);
+            self.mouse.follow(&mut self.world, scripts, self.pointer, view);
+            scripts.tick(&mut self.world, &self.frame, [x, y]);
             self.problems.extend(scripts.messages());
         }
         self.world.arrange();
@@ -267,7 +292,8 @@ impl Scene {
 
     /// Writes all texts that changed. Says whether that is all, or some layers have to be loaded again for it.
     fn write_texts(&mut self) -> bool {
-        let scale = self.scale() * self.world.general.zoom.max(0.01);
+        let zoom = self.world.size.map_or(1.0, |_| self.world.general.zoom.max(0.01));
+        let scale = self.scale() * zoom;
         let mut complete = true;
         let Self { painter, fonts, files, world, things, problems, .. } = self;
         for (thing, object) in things.iter_mut().zip(&mut world.objects) {
@@ -298,27 +324,10 @@ impl Scene {
 
     /// Works out how the scene is seen.
     fn look(&mut self) {
-        let [width, height] = self.size.map(|side| side as f32);
-        let general = &self.world.general;
-        let frame = &mut self.frame;
-        frame.screen = [width, height];
-        (frame.near, frame.far) = (general.near, general.far);
+        let (general, frame) = (&self.world.general, &mut self.frame);
+        frame.screen = self.size.map(|side| side as f32);
         (frame.ambient, frame.skylight) = (general.ambient_color, general.skylight_color);
-        if let Some(size) = self.world.size {
-            let scale = (width / size[0]).max(height / size[1]) * general.zoom.max(0.01);
-            let half = [width / scale / 2.0, height / scale / 2.0];
-            let [x, y] = [size[0] / 2.0, size[1] / 2.0];
-            frame.eye = [x, y, 0.0];
-            frame.view = Matrix::IDENTITY;
-            let (left, right, bottom, top) = (x - half[0], x + half[0], y - half[1], y + half[1]);
-            frame.projection = Matrix::orthographic(left, right, bottom, top, -general.far, general.far);
-        } else {
-            let camera = &self.world.camera;
-            frame.eye = camera.eye;
-            frame.view = Matrix::look_at(camera.eye, camera.center, camera.up);
-            frame.projection = Matrix::perspective(general.fov.to_radians(), width / height, general.near, general.far);
-        }
-        frame.view_projection = frame.view * frame.projection;
+        self.camera.look(&self.world, &self.builtin.fit, frame);
     }
 
     /// The order in which layers are drawn. A layer whose picture others use comes before the first of them, and once
@@ -362,8 +371,7 @@ impl Scene {
         let turns = self.turns();
         let mut changed = color != self.drawn.1 || turns != self.drawn.0;
         let mut errors = Vec::new();
-        let edges = self.edges();
-        let Self { painter, pool, frame, format, pictures, choices, world, things, .. } = self;
+        let Self { painter, pool, frame, format, pictures, choices, world, things, camera, .. } = self;
         let scope = Scope { painter, pool, frame, format: *format, pictures, choices };
         let mut prepared = HashMap::new();
         for turn in &turns {
@@ -378,13 +386,8 @@ impl Scene {
                 changed |= shown && *new;
                 continue;
             }
-            let [x, y] = look.offset();
-            let mut model = Matrix::moved([x, y, 0.0]) * object.matrix;
-            if let (Kind::Text(text), Some(edges)) = (&object.kind, edges) {
-                let [across, down] = anchor(&text.writing.anchor, edges, world.size.unwrap_or_default());
-                model = model * Matrix::moved([across, down, 0.0]);
-            }
-            let placement = Placement { model, view_projection: frame.view_projection };
+            let (model, view_projection) = place(world, camera, frame, index);
+            let placement = Placement { model, view_projection };
             match layer.prepare(&scope, object, look, placement, changed) {
                 Ok(new) if shown => changed |= new,
                 Ok(new) => {
@@ -396,15 +399,6 @@ impl Scene {
         self.drawn = (turns, color);
         self.problems.extend(errors);
         changed
-    }
-
-    /// The left, bottom, right and top edge of what the screen shows of a flat scene.
-    fn edges(&self) -> Option<[f32; 4]> {
-        self.world.size?;
-        let corners = self.frame.projection.inverse();
-        let ([left, bottom, _], [right, top, _]) =
-            (corners.project([-1.0, -1.0, 0.5]), corners.project([1.0, 1.0, 0.5]));
-        Some([left, bottom, right, top])
     }
 
     /// Draws the picture that [`Scene::prepare`] worked out.
@@ -437,6 +431,20 @@ enum Turn {
     Share(usize),
     /// It is drawn to the scene.
     Draw(usize),
+}
+
+/// Where a layer is in the scene, and how it gets from there to the screen.
+fn place(world: &World, camera: &Camera, frame: &Frame, index: usize) -> (Matrix, Matrix) {
+    let object = &world.objects[index];
+    let look = object.look();
+    let [x, y] = look.map_or([0.0; 2], Look::offset);
+    let mut model = Matrix::moved([x, y, 0.0]) * object.matrix * Matrix::moved(camera.offset(world, index));
+    if let (Kind::Text(text), Some(edges)) = (&object.kind, camera.edges) {
+        let [across, up] = anchor(&text.writing.anchor, edges, world.size.unwrap_or_default());
+        model = model * Matrix::moved([across, up, 0.0]);
+    }
+    let deep = world.size.is_some() && look.is_some_and(|look| look.perspective);
+    (model, if deep { camera.deep } else { frame.view_projection })
 }
 
 /// How far something has to move that keeps its distance from an edge of the screen.

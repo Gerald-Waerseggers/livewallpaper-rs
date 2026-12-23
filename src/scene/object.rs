@@ -147,7 +147,7 @@ impl Default for General {
             ambient_color: [0.3; 3],
             skylight_color: [0.3; 3],
             hdr: false,
-            bloom: false,
+            bloom: true,
             bloom_strength: 2.0,
             bloom_threshold: 0.65,
             bloom_tint: [1.0; 3],
@@ -160,14 +160,14 @@ impl Default for General {
             parallax: false,
             parallax_amount: 0.5,
             parallax_delay: 0.1,
-            parallax_mouse: 0.0,
+            parallax_mouse: 0.5,
             shake: false,
             shake_amplitude: 0.5,
             shake_roughness: 1.0,
             shake_speed: 3.0,
             fov: 50.0,
-            layer_fov: 50.0,
-            near: 0.01,
+            layer_fov: 95.0,
+            near: 0.1,
             far: 10000.0,
             zoom: 1.0,
             gravity_direction: [0.0, -1.0, 0.0],
@@ -258,10 +258,10 @@ pub struct Object {
     pub visible: bool,
     /// How much the object moves when the camera does.
     pub parallax_depth: [f32; 2],
-    /// Whether the object keeps clicks from what is behind it.
+    /// Whether the object notices the mouse.
     pub solid: bool,
-    /// Whether clicks also reach what is behind the object, although it takes them itself.
-    pub keeps_clicks: bool,
+    /// Whether the mouse does not reach what is behind the object.
+    pub stops_clicks: bool,
     pub kind: Kind,
     /// What plays in the object, as far as that is known already.
     pub playback: Option<Box<Playback>>,
@@ -301,8 +301,8 @@ impl Default for Object {
             scale: [1.0; 3],
             visible: true,
             parallax_depth: [1.0; 2],
-            solid: false,
-            keeps_clicks: false,
+            solid: true,
+            stops_clicks: false,
             kind: Kind::Group,
             playback: None,
             players: Vec::new(),
@@ -321,7 +321,7 @@ properties!(Object {
     "visible" => visible,
     "parallaxDepth" => parallax_depth,
     "solid" => solid,
-    "disablepropagation" => keeps_clicks,
+    "disablepropagation" => stops_clicks,
     "attachment" => attachment,
 });
 

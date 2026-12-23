@@ -35,8 +35,8 @@ pub struct World {
     pub scripted: bool,
     /// The current values of materials, as far as something can change them or ask for them.
     pub constants: HashMap<(usize, PassPlace, String), Value>,
-    /// The object that the scene is seen from, instead of [`World::camera`].
-    pub active_camera: Option<usize>,
+    /// The camera that a script prefers.
+    pub chosen_camera: Option<usize>,
     /// What scripts want to have done.
     pub requests: Vec<Request>,
     /// The objects as they are in the file, for scripts that ask for them.
@@ -435,6 +435,14 @@ impl World {
             let difference = (goal - *angle + whole / 2.0).rem_euclid(whole) - whole / 2.0;
             *angle += difference * turn;
         }
+    }
+
+    /// The object that the scene is seen from, instead of [`World::camera`].
+    pub fn active_camera(&self) -> Option<usize> {
+        let is_camera = |&index: &usize| {
+            self.objects.get(index).is_some_and(|object| object.shown && matches!(object.kind, Kind::Camera(_)))
+        };
+        self.chosen_camera.filter(is_camera).or_else(|| self.order.iter().copied().find(is_camera))
     }
 
     /// Works out where everything is.
