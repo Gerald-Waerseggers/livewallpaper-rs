@@ -6,10 +6,10 @@ use crate::picture::Picture;
 use crate::scene::files::Files;
 use crate::scene::tex::{self, Format, Frame, Packing};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -210,17 +210,28 @@ fn dxgi(format: Format) -> DXGI_FORMAT {
     }
 }
 
+/// The textures that are in use somewhere in the scene, by their names.
+#[derive(Default)]
+pub struct Known(RefCell<HashMap<String, Weak<Texture>>>);
+
 /// Hands out textures by name. Their pixels arrive later.
 pub struct Textures<'a> {
     files: &'a Files,
-    known: RefCell<HashMap<String, Option<Arc<Texture>>>>,
+    known: &'a Known,
+    /// The names that turned out to be of no use, so that each of them is only reported once.
+    missing: RefCell<HashSet<String>>,
     queue: Sender<Arc<Texture>>,
     problems: &'a Mutex<Vec<String>>,
 }
 
 /// Runs `build` while other threads unpack the textures that it asks for, and returns when all of them are ready.
 /// The second result lists what went wrong with single textures, because a scene can do without them.
-pub fn with_textures<T>(gpu: &Gpu, files: &Files, build: impl FnOnce(&Textures) -> T) -> (T, Vec<String>) {
+pub fn with_textures<T>(
+    gpu: &Gpu,
+    files: &Files,
+    known: &Known,
+    build: impl FnOnce(&Textures) -> T,
+) -> (T, Vec<String>) {
     let problems = Mutex::new(Vec::new());
     let (queue, jobs) = channel();
     let jobs = Mutex::new(jobs);
@@ -231,7 +242,7 @@ pub fn with_textures<T>(gpu: &Gpu, files: &Files, build: impl FnOnce(&Textures) 
             scope.spawn(|| unpack(&shared, files, &jobs, &problems));
         }
         // The threads end when the queue is gone, which happens at the end of this block.
-        build(&Textures { files, known: RefCell::default(), queue, problems: &problems })
+        build(&Textures { files, known, missing: RefCell::default(), queue, problems: &problems })
     });
     (result, problems.into_inner().unwrap_or_default())
 }
@@ -261,25 +272,28 @@ fn file_name(name: &str) -> String {
 impl Textures<'_> {
     /// Finds a texture by the name that materials use. Nothing is returned for one that is missing or damaged.
     pub fn get(&self, name: &str) -> Option<Arc<Texture>> {
-        if let Some(known) = self.known.borrow().get(name) {
-            return known.clone();
+        if let Some(known) = self.known.0.borrow().get(name).and_then(Weak::upgrade) {
+            return Some(known);
+        }
+        if self.missing.borrow().contains(name) {
+            return None;
         }
         let load = || {
             let data = self.files.read(&file_name(name))?;
             let texture = tex::Texture::read(&data).map_err(|error| format!("{name}: {error}"))?;
             Ok::<_, String>(Arc::new(Texture::describe(name, &texture)))
         };
-        let texture = match load() {
+        match load() {
             Ok(texture) => {
                 let _ = self.queue.send(texture.clone());
+                self.known.0.borrow_mut().insert(name.to_owned(), Arc::downgrade(&texture));
                 Some(texture)
             }
             Err(error) => {
                 self.problems.lock().expect("no thread panics with the list").push(error);
+                self.missing.borrow_mut().insert(name.to_owned());
                 None
             }
-        };
-        self.known.borrow_mut().insert(name.to_owned(), texture.clone());
-        texture
+        }
     }
 }

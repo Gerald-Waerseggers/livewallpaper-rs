@@ -218,9 +218,8 @@ pub enum EffectPass {
         /// The buffer to draw to. Without one, the result is the new picture.
         target: Option<String>,
         /// Which buffers are read in which places.
-        bind: Vec<(usize, String)>,
-        /// The picture is first put on top of what is behind the layer.
-        compose: bool,
+        bind: Vec<Bind>,
+        conditions: Conditions,
     },
     Copy {
         source: String,
@@ -232,6 +231,17 @@ pub enum EffectPass {
     },
 }
 
+#[derive(Clone, Debug)]
+pub struct Bind {
+    pub slot: usize,
+    pub name: String,
+    pub conditions: Conditions,
+}
+
+/// The switches with which a part of an effect is used. One of the lists has to be fulfilled.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Conditions(Vec<Vec<(String, i32)>>);
+
 /// A picture that the passes of an effect use among themselves.
 #[derive(Clone, Debug)]
 pub struct Buffer {
@@ -239,6 +249,9 @@ pub struct Buffer {
     pub size: BufferSize,
     /// Without one, the buffer has the format of the screen.
     pub format: Option<DXGI_FORMAT>,
+    /// Whether the picture starts again behind its edges.
+    pub repeat: bool,
+    pub conditions: Conditions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -247,6 +260,26 @@ pub enum BufferSize {
     Part(f32),
     /// The size of the layer, made to fit into a square with this side.
     Fit(f32),
+    Fixed([f32; 2]),
+}
+
+impl Conditions {
+    fn read(json: &Json) -> Self {
+        let read = |json: &Json| {
+            let switches = json.as_object().into_iter().flatten();
+            switches.map(|(name, value)| (name.to_uppercase(), value.as_i64().unwrap_or(1) as i32)).collect()
+        };
+        match json {
+            Json::Array(all) => Self(all.iter().map(read).collect()),
+            Json::Object(_) => Self(vec![read(json)]),
+            _ => Self::default(),
+        }
+    }
+
+    pub fn allow(&self, combos: &Combos) -> bool {
+        let on = |(name, value): &(String, i32)| combos.get(name).copied().unwrap_or_default() == *value;
+        self.0.is_empty() || self.0.iter().any(|switches| switches.iter().all(on))
+    }
 }
 
 impl Effect {
@@ -254,6 +287,10 @@ impl Effect {
         let json = files.json(name)?;
         let list = |name: &str| json[name].as_array().cloned().unwrap_or_default();
         let text = |json: &Json, name: &str| json[name].as_str().unwrap_or_default().to_owned();
+        let bind = |json: &Json| {
+            let (slot, name) = (json["index"].as_u64()? as usize, json["name"].as_str()?.to_owned());
+            Some(Bind { slot, name, conditions: Conditions::read(&json["conditions"]) })
+        };
         let passes = list("passes");
         let passes = passes.iter().filter_map(|pass| {
             let (source, target) = (text(pass, "source"), text(pass, "target"));
@@ -264,13 +301,8 @@ impl Effect {
                 None => EffectPass::Draw {
                     material: pass["material"].as_str()?.to_owned(),
                     target: Some(target).filter(|target| !target.is_empty()),
-                    bind: pass["bind"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|bind| Some((bind["index"].as_u64()? as usize, bind["name"].as_str()?.to_owned())))
-                        .collect(),
-                    compose: pass["compose"].as_bool().unwrap_or_default(),
+                    bind: pass["bind"].as_array().into_iter().flatten().filter_map(bind).collect(),
+                    conditions: Conditions::read(&pass["conditions"]),
                 },
             })
         });
@@ -279,11 +311,14 @@ impl Effect {
             let number = |name: &str| buffer[name].as_f64().filter(|&number| number > 0.0).map(|number| number as f32);
             Buffer {
                 name: text(buffer, "name"),
-                size: match number("fit") {
-                    Some(side) => BufferSize::Fit(side),
-                    None => BufferSize::Part(number("scale").unwrap_or(1.0)),
+                size: match (number("fit"), number("width"), number("height")) {
+                    (Some(side), ..) => BufferSize::Fit(side),
+                    (None, Some(width), Some(height)) => BufferSize::Fixed([width, height]),
+                    _ => BufferSize::Part(number("scale").unwrap_or(1.0)),
                 },
                 format: format(&text(buffer, "format")),
+                repeat: buffer["uvs"] == "repeat",
+                conditions: Conditions::read(&buffer["conditions"]),
             }
         });
         Ok(Self { passes: passes.collect(), buffers: buffers.collect() })
@@ -291,12 +326,13 @@ impl Effect {
 }
 
 impl BufferSize {
-    pub fn of(self, [width, height]: [f32; 2]) -> [u32; 2] {
+    pub fn of(self, [width, height]: [f32; 2]) -> [f32; 2] {
         let scale = match self {
             Self::Part(part) => 1.0 / part,
             Self::Fit(side) => (side / width.max(height)).min(1.0),
+            Self::Fixed(size) => return size,
         };
-        [width, height].map(|side| (side * scale).max(1.0) as u32)
+        [width, height].map(|side| (side * scale).floor().max(1.0))
     }
 }
 
@@ -352,8 +388,16 @@ mod tests {
 
     #[test]
     fn measures_buffers() {
-        assert_eq!(BufferSize::Part(2.0).of([1920.0, 1080.0]), [960, 540]);
-        assert_eq!(BufferSize::Fit(512.0).of([2048.0, 1024.0]), [512, 256]);
-        assert_eq!(BufferSize::Fit(512.0).of([100.0, 50.0]), [100, 50]);
+        assert_eq!(BufferSize::Part(2.0).of([1920.0, 1080.0]), [960.0, 540.0]);
+        assert_eq!(BufferSize::Fit(512.0).of([2048.0, 1024.0]), [512.0, 256.0]);
+        assert_eq!(BufferSize::Fit(512.0).of([100.0, 50.0]), [100.0, 50.0]);
+    }
+
+    #[test]
+    fn checks_conditions() {
+        let combos = Combos::from([("LIGHTING".to_owned(), 1), ("MODE".to_owned(), 2)]);
+        let allowed = |json| Conditions::read(&json).allow(&combos);
+        assert!(allowed(json!(null)) && allowed(json!([])) && allowed(json!([{ "LIGHTING": 1 }])));
+        assert!(!allowed(json!([{ "LIGHTING": 1, "MODE": 3 }])) && allowed(json!([{ "MODE": 3 }, { "MODE": 2 }])));
     }
 }

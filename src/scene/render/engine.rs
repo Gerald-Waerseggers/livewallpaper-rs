@@ -455,9 +455,9 @@ fn write_array(constant: &Constant, values: &[f32], width: usize, buffer: &mut [
 
 /// Matrices are stored column by column, and each column starts a new group of four numbers.
 fn write_matrix(constant: &Constant, matrix: &Matrix, buffer: &mut [u8]) {
-    for column in 0..constant.columns.min(4) {
-        for row in 0..constant.rows.min(4) {
-            put_number(constant, constant.offset + column * 16 + row * 4, matrix.0[row][column], buffer);
+    for (row, parts) in matrix.0.iter().enumerate().take(constant.rows) {
+        for (column, &part) in parts.iter().enumerate().take(constant.columns) {
+            put_number(constant, constant.offset + column * 16 + row * 4, part, buffer);
         }
     }
 }

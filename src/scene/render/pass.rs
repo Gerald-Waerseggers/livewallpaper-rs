@@ -3,6 +3,7 @@
 use super::engine::{Drawn, Frame, write_floats};
 use super::pipeline::{Element, Pipeline};
 use super::states::States;
+use super::texture::Texture;
 use crate::Result;
 use crate::gpu::{Gpu, Surface};
 use crate::scene::material::Blending;
@@ -55,6 +56,16 @@ impl Bound {
             unfiltered: false,
             clamped: true,
         }
+    }
+
+    pub fn texture(texture: &Texture, image: usize) -> Option<Self> {
+        Some(Self {
+            view: texture.view(image)?.clone(),
+            resolution: texture.resolution,
+            mips: texture.mips,
+            unfiltered: texture.unfiltered,
+            clamped: texture.clamped,
+        })
     }
 }
 
@@ -143,6 +154,8 @@ impl Painter {
             ..Default::default()
         };
         unsafe {
+            // Direct3D refuses to draw to something that is still bound as a texture.
+            crate::gpu::unbind(&self.gpu.context, 16);
             self.gpu.context.OMSetRenderTargets(Some(&[Some(surface.target.clone())]), depth);
             self.gpu.context.RSSetViewports(Some(&[viewport]));
         }
@@ -218,29 +231,26 @@ impl Pass {
         Some(crate::scene::material::default_value(&parameter.default))
     }
 
-    /// Draws a mesh. `inputs` holds the texture for each place.
-    pub fn draw(
-        &mut self,
-        painter: &Painter,
-        frame: &Frame,
-        drawn: &mut Drawn,
-        inputs: &[Option<Bound>],
-        mesh: &Mesh,
-    ) -> Result<()> {
-        let (gpu, states) = (&painter.gpu, &painter.states);
-        let context = &gpu.context;
-        for (slot, input) in inputs.iter().enumerate().take(16) {
-            if let Some(input) = input {
-                drawn.resolutions[slot] = input.resolution;
-                drawn.mips[slot] = input.mips as f32;
-            }
-        }
-        let layout = self.pipeline.layout(gpu, mesh.elements)?;
-        let failed = |error| format!("shader {} cannot be used: {error}", self.pipeline.name);
+    /// Works out all values that the program gives to the shader. Says whether any value differs from the last time
+    /// that the pass was drawn.
+    pub fn prepare(&mut self, frame: &Frame, drawn: &Drawn) -> bool {
+        let mut changed = false;
         for (stage, values) in self.pipeline.stages.iter().zip(&mut self.values) {
             for &(engine, index) in &stage.engine {
                 drawn.write(engine, frame, &stage.constants[index], &mut values.data);
             }
+            changed |= values.sent != values.data;
+        }
+        changed
+    }
+
+    /// Draws a mesh. `inputs` holds the texture for each place.
+    pub fn draw(&mut self, painter: &Painter, inputs: &[Option<Bound>], mesh: &Mesh) -> Result<()> {
+        let (gpu, states) = (&painter.gpu, &painter.states);
+        let context = &gpu.context;
+        let layout = self.pipeline.layout(gpu, mesh.elements)?;
+        let failed = |error| format!("shader {} cannot be used: {error}", self.pipeline.name);
+        for (stage, values) in self.pipeline.stages.iter().zip(&mut self.values) {
             if !values.data.is_empty() {
                 let buffer = match &values.buffer {
                     Some(buffer) => buffer,
@@ -315,10 +325,5 @@ impl Pass {
             }
         }
         Ok(())
-    }
-
-    /// Lets go of the textures, so that they can be drawn to again.
-    pub fn finish(&self, painter: &Painter) {
-        crate::gpu::unbind(&painter.gpu.context, self.pipeline.slots);
     }
 }

@@ -78,6 +78,15 @@ impl Value {
         }
     }
 
+    /// The value as a number, if that is what it looks like.
+    pub fn number(&self) -> Option<f64> {
+        match self {
+            Self::Bool(_) | Self::Number(_) => Some(self.as_number()),
+            Self::Text(text) => text.trim().parse().ok(),
+            Self::None | Self::Vector(_) => None,
+        }
+    }
+
     pub fn as_f32(&self) -> f32 {
         self.as_number() as f32
     }

@@ -3,6 +3,7 @@
 pub mod gpu;
 pub mod mapped;
 pub mod picture;
+pub mod project;
 pub mod scene;
 
 /// Errors are texts for the log and for the settings window.

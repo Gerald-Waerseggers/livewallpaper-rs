@@ -1,7 +1,11 @@
 //! Draws scenes with Direct3D.
 
+pub mod canvas;
 pub mod engine;
+pub mod layer;
 pub mod pass;
 pub mod pipeline;
+pub mod pool;
+pub mod scene;
 pub mod states;
 pub mod texture;
