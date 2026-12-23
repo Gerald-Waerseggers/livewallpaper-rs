@@ -326,7 +326,7 @@ mod tests {
         scripts.apply_properties(&mut world, properties(false), properties(false));
         scripts.tick(&mut world, &frame, [0.0; 2]);
         let Kind::Text(text) = &world.objects[0].kind else { panic!() };
-        assert_eq!(text.text, "started 2", "{:?}", scripts.host.messages);
+        assert_eq!(text.writing.text, "started 2", "{:?}", scripts.host.messages);
         assert_eq!(world.objects[0].origin, [1.0, 2.0, 3.0]);
         assert_eq!(world.objects[1].origin, [11.0, 20.0, 0.0]);
         assert_eq!(world.objects[1].scale, [2.0; 3]);

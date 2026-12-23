@@ -478,17 +478,7 @@ fn kind(json: &Json) -> Kind {
             config: json["config"].clone(),
         }))
     } else if has("text") {
-        Kind::Text(Box::new(Text {
-            effects: effects(json),
-            point_size: 32.0,
-            horizontal: "center".to_owned(),
-            vertical: "center".to_owned(),
-            max_rows: 1,
-            max_width: 500.0,
-            background_brightness: 1.0,
-            shadow_opacity: 1.0,
-            ..Text::default()
-        }))
+        Kind::Text(Box::new(Text { effects: effects(json), ..Text::default() }))
     } else if has("particle") {
         Kind::Particles(Box::new(Particles { file: text("particle"), instance: Instance::default() }))
     } else if has("sound") {

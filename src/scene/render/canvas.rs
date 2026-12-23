@@ -1,6 +1,6 @@
 //! What the scene is drawn to.
 
-use super::layer::Scope;
+use super::chain::Scope;
 use super::pass::{Bound, Painter};
 use super::pool::Lent;
 use crate::Result;

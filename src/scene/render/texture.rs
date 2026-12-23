@@ -71,16 +71,26 @@ impl Texture {
     }
 
     pub fn from_picture(gpu: &Gpu, name: &str, picture: &Picture) -> Result<Self> {
-        let pitch = picture.width as usize * 4;
-        let level = Pixels { data: &picture.pixels, pitch, slice: 0 };
-        let view = gpu.texture(picture.width, picture.height, DXGI_FORMAT_R8G8B8A8_UNORM, &[level]);
+        Self::from_pixels(gpu, name, [picture.width, picture.height], Format::Rgba8, &picture.pixels)
+    }
+
+    /// Makes a texture without smaller sizes from rows of pixels that follow each other without gaps.
+    pub fn from_pixels(
+        gpu: &Gpu,
+        name: &str,
+        [width, height]: [u32; 2],
+        format: Format,
+        pixels: &[u8],
+    ) -> Result<Self> {
+        let level = Pixels { data: pixels, pitch: format.layout(width, height).0, slice: 0 };
+        let view = gpu.texture(width, height, dxgi(format), &[level]);
         let view = view.map_err(|error| format!("{name} does not fit on the graphics card: {error}"))?;
-        let (width, height) = (picture.width as f32, picture.height as f32);
+        let (width, height) = (width as f32, height as f32);
         Ok(Self {
             name: name.to_owned(),
             views: OnceLock::from(Views(vec![view])),
             resolution: [width, height, width, height],
-            format: Format::Rgba8,
+            format,
             unfiltered: false,
             clamped: true,
             mips: 1,

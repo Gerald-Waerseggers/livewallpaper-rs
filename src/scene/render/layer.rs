@@ -1,591 +1,63 @@
 //! Pictures and texts with their effects.
 //!
-//! The material of a layer makes its first picture. Each effect then turns that into another one, which takes one or
-//! more passes, and the last pass of all draws to the scene instead. Passes that get the same values and textures as
-//! in the frame before would make the same picture again, so the picture after them is kept as long as that is true.
+//! The material of a layer makes its first picture. Each effect then turns that into another one, and the last pass of
+//! all draws to the scene instead. Passes that get the same values and textures as in the frame before would make the
+//! same picture again, so the picture after them is kept as long as that is true.
 
 use super::canvas::Canvas;
-use super::engine::{Drawn, Frame};
-use super::pass::{Bound, Mesh, Painter, Pass};
-use super::pipeline::Library;
-use super::pool::{Lent, Pool};
-use super::texture::{Texture, Textures};
+use super::chain::{Chain, Current, Given, Input, LayerPass, Loader, News, Owner, Placement, Scope, Step, Target};
+use super::engine::Drawn;
+use super::pass::Mesh;
+use super::pool::Lent;
+use super::texture::Texture;
 use crate::Result;
 use crate::gpu::Gpu;
 use crate::scene::files::Files;
-use crate::scene::material::{Blending, Effect, EffectPass, Material, Model, UserTexture};
+use crate::scene::material::{Blending, Material, Model};
 use crate::scene::math::Matrix;
 use crate::scene::media;
-use crate::scene::object::{self, Look, Object};
-use crate::scene::shader::program::Combos;
+use crate::scene::object::{Kind, Look, Object, Writing};
+use crate::scene::tex::Format;
+use crate::scene::text::{Fonts, Lines, Raster};
 use crate::scene::value::Value;
-use crate::scene::world::{PassPlace, Place, World};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::scene::world::{PassPlace, World};
 use std::rc::Rc;
 use std::sync::Arc;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-/// What is needed to get things ready for drawing.
-pub struct Loader<'a> {
-    pub painter: &'a Painter,
-    pub files: &'a Files,
-    pub library: &'a Library,
-    pub textures: &'a Textures<'a>,
-    /// The switches that are the same for everything in the scene.
-    pub combos: &'a Combos,
-    /// The size of the output in pixels.
-    pub screen: [f32; 2],
-    /// The number of pixels for one unit of the scene.
-    pub scale: f32,
-}
-
-/// What is the same for all layers in one frame.
-pub struct Scope<'a> {
-    pub painter: &'a Painter,
-    pub pool: &'a Pool,
-    pub frame: &'a Frame,
-    /// The format of the scene, which all pictures have that do not ask for another one.
-    pub format: DXGI_FORMAT,
-    /// The finished pictures of layers that other layers use, by the number of the layer.
-    pub pictures: &'a RefCell<HashMap<i64, Shared>>,
-    pub choices: &'a Choices,
-}
-
-pub struct Shared {
-    pub picture: Option<Rc<Lent>>,
-    pub nominal: [f32; 2],
-    pub changed: bool,
-}
-
-/// The textures that the user or the music chose.
-#[derive(Default)]
-pub struct Choices(pub Vec<Choice>);
-
-pub struct Choice {
-    pub name: UserTexture,
-    pub texture: Option<Arc<Texture>>,
-    pub changed: bool,
-}
-
-impl Choices {
-    pub fn get(&self, name: &UserTexture) -> Option<&Choice> {
-        self.0.iter().find(|choice| choice.name == *name)
-    }
-}
-
-/// Where a layer is, and how the scene is seen.
-#[derive(Clone, Copy, Debug)]
-pub struct Placement {
-    pub model: Matrix,
-    pub view_projection: Matrix,
-}
-
-/// Where the texture of a pass comes from.
-#[derive(Clone)]
-pub enum Input {
-    /// The picture of the layer so far.
-    Previous,
-    /// A picture of the same effect.
-    Buffer(usize),
-    Texture(Arc<Texture>),
-    /// Chosen by the user or the music. The texture is for the time until then.
-    User(UserTexture, Option<Arc<Texture>>),
-    /// The finished picture of another layer.
-    Layer(i64),
-    /// What the scene shows so far.
-    Screen {
-        mipmapped: bool,
-    },
-}
-
-pub struct LayerPass {
-    pub pass: Pass,
-    pub inputs: Vec<Option<Input>>,
-}
-
-/// The layer that a pass is for.
-struct Owner<'a> {
-    object: usize,
-    id: i64,
-    place: PassPlace,
-    buffers: &'a [Slot],
-}
-
-impl Loader<'_> {
-    /// Finds the texture or picture with a name that a material uses.
-    fn find(&self, name: &str, owner: &Owner) -> Option<Input> {
-        if name == "previous" {
-            return Some(Input::Previous);
-        }
-        let is = |slot: &Slot| slot.name == name;
-        // Scenes add the numbers of the layer and of the effect to the names of such pictures.
-        let begins = |slot: &Slot| name.strip_prefix(&slot.name).is_some_and(|rest| rest.starts_with('_'));
-        let buffer = owner.buffers.iter().position(is).or_else(|| owner.buffers.iter().position(begins));
-        if let Some(index) = buffer {
-            return Some(Input::Buffer(index));
-        }
-        let layer =
-            ["_rt_imageLayerComposite_", "_rt_imageLayerAlbedo_"].iter().find_map(|start| name.strip_prefix(start));
-        if let Some(id) = layer {
-            let id = id.split('_').next()?.parse().ok()?;
-            return Some(if id == owner.id { Input::Previous } else { Input::Layer(id) });
-        }
-        match name {
-            "_rt_FullFrameBuffer" => Some(Input::Screen { mipmapped: false }),
-            "_rt_MipMappedFrameBuffer" => Some(Input::Screen { mipmapped: true }),
-            _ if name.starts_with("_rt_") || name.starts_with("_alias_") => None,
-            _ => self.textures.get(name).map(Input::Texture),
-        }
-    }
-
-    /// Gets a material ready. `bind` has the pictures that an effect gives to it.
-    fn pass(
-        &self,
-        world: &mut World,
-        material: &Material,
-        owner: &Owner,
-        bind: &[(usize, String)],
-        combos: &[(&str, i32)],
-    ) -> Result<LayerPass> {
-        let program = self.library.program(self.files, &material.shader)?;
-        let mut inputs: Vec<Option<Input>> = vec![None; 16];
-        for (slot, name) in material.textures.iter().enumerate() {
-            inputs[slot] = name.as_ref().and_then(|name| self.find(name, owner));
-        }
-        for (slot, name) in material.user_textures.iter().enumerate() {
-            if let Some(name) = name {
-                let fallback = match inputs[slot].take() {
-                    Some(Input::Texture(texture)) => Some(texture),
-                    _ => None,
-                };
-                inputs[slot] = Some(Input::User(name.clone(), fallback));
-            }
-        }
-        for (slot, name) in bind.iter().filter(|(slot, _)| *slot < 16) {
-            // What the scene itself says is more important, as far as there is something in it.
-            if inputs[*slot].is_none() {
-                inputs[*slot] = self.find(name, owner);
-            }
-        }
-        if inputs[0].is_none() && owner.place.effect.is_some() {
-            inputs[0] = Some(Input::Previous);
-        }
-        let mut all = self.combos.clone();
-        all.extend(program.choose(&material.combos, |slot| inputs.get(slot).is_some_and(Option::is_some)));
-        all.extend(combos.iter().map(|&(name, value)| (name.to_owned(), value)));
-        for sampler in &program.samplers {
-            if let Some(slot) = inputs.get_mut(sampler.slot)
-                && slot.is_none()
-                && let Some(name) = &sampler.default
-            {
-                *slot = self.find(name, owner);
-            }
-            if sampler.wants_format
-                && let Some(Some(Input::Texture(texture))) = inputs.get(sampler.slot)
-            {
-                all.insert(format!("TEX{}FORMAT", sampler.slot), texture.format as i32);
-            }
-        }
-        let pipeline = self.library.pipeline(self.files, &program, all)?;
-        inputs.truncate(pipeline.slots);
-        let mut pass = Pass::new(pipeline);
-        pass.blending = material.blending;
-        pass.cull = false;
-        pass.depth_test = material.depth_test;
-        pass.depth_write = material.depth_write;
-        pass.color_write = material.color_write;
-        for (name, setting) in &material.constants {
-            let place = Place::Constant { object: owner.object, pass: owner.place, name: name.clone() };
-            // Values that can change have been found before.
-            let value = world.get(&place).unwrap_or_else(|| world.settle(place, setting.clone()));
-            if !value.is_none() {
-                pass.set(name, &value);
-            }
-        }
-        Ok(LayerPass { pass, inputs })
-    }
-}
-
-/// The pictures that are there before a pass.
-#[derive(Clone, Copy, Default)]
-struct Given<'a> {
-    previous: Option<&'a Bound>,
-    buffers: &'a [Slot],
-    /// The number of the picture in an animated texture.
-    image: usize,
-}
-
-/// What changed in this frame, as far as a pass can see it.
-struct News<'a> {
-    previous: bool,
-    behind: bool,
-    buffers: &'a [Slot],
-    nominal: [f32; 2],
-}
-
-impl LayerPass {
-    /// Works out the values of the pass. Says whether it would draw something else than the last time.
-    fn prepare(&mut self, scope: &Scope, drawn: &mut Drawn, news: &News) -> bool {
-        let mut changed = false;
-        let whole = |[width, height]: [f32; 2]| [width, height, width, height];
-        for (slot, input) in self.inputs.iter().enumerate() {
-            let (resolution, mips, new) = match input {
-                None => continue,
-                Some(Input::Previous) => (whole(news.nominal), 1, news.previous),
-                Some(Input::Buffer(index)) => {
-                    let buffer = &news.buffers[*index];
-                    (whole(buffer.nominal), 1, buffer.changed)
-                }
-                Some(Input::Texture(texture)) => (texture.resolution, texture.mips, false),
-                Some(Input::User(name, fallback)) => {
-                    let choice = scope.choices.get(name);
-                    let texture = choice.and_then(|choice| choice.texture.as_ref()).or(fallback.as_ref());
-                    let new = choice.is_some_and(|choice| choice.changed);
-                    texture.map_or(([1.0; 4], 1, new), |texture| (texture.resolution, texture.mips, new))
-                }
-                Some(Input::Layer(id)) => {
-                    let pictures = scope.pictures.borrow();
-                    pictures.get(id).map_or(([1.0; 4], 1, false), |other| (whole(other.nominal), 1, other.changed))
-                }
-                Some(Input::Screen { mipmapped }) => {
-                    let [width, height] = scope.frame.screen;
-                    let mips = if *mipmapped { width.max(height).log2() as usize + 1 } else { 1 };
-                    (whole([width, height]), mips, news.behind)
-                }
-            };
-            drawn.resolutions[slot] = resolution;
-            drawn.mips[slot] = mips as f32;
-            changed |= new;
-        }
-        changed | self.pass.prepare(scope.frame, drawn)
-    }
-
-    /// Whether the pass needs the picture that is behind the layer.
-    fn reads_screen(&self) -> bool {
-        self.inputs.iter().flatten().any(|input| matches!(input, Input::Screen { .. }))
-    }
-
-    fn draw(
-        &mut self,
-        scope: &Scope,
-        canvas: &mut Canvas,
-        target: Option<&Lent>,
-        given: Given,
-        mesh: &Mesh,
-    ) -> Result<()> {
-        let Given { previous, buffers, image } = given;
-        let mut bound = [const { None::<Bound> }; 16];
-        for (slot, input) in self.inputs.iter().enumerate() {
-            bound[slot] = match input {
-                None => None,
-                Some(Input::Previous) => previous.cloned(),
-                Some(Input::Buffer(index)) => buffers[*index].bound(),
-                Some(Input::Texture(texture)) => Bound::texture(texture, if slot == 0 { image } else { 0 }),
-                Some(Input::User(name, fallback)) => {
-                    let choice = scope.choices.get(name).and_then(|choice| choice.texture.as_ref());
-                    choice.or(fallback.as_ref()).and_then(|texture| Bound::texture(texture, 0))
-                }
-                Some(Input::Layer(id)) => {
-                    let pictures = scope.pictures.borrow();
-                    pictures.get(id).and_then(|other| other.picture.as_ref()).map(|picture| Bound::surface(picture))
-                }
-                Some(Input::Screen { mipmapped }) => Some(canvas.behind(scope, *mipmapped, target.is_none())?),
-            };
-        }
-        match target {
-            Some(surface) => scope.painter.draw_to(surface, None),
-            None => canvas.begin(scope.painter),
-        }
-        self.pass.draw(scope.painter, &bound, mesh)
-    }
-}
-
-/// A picture of an effect.
-struct Slot {
-    name: String,
-    size: [u32; 2],
-    /// The size that shaders are told, which differs when the layer is drawn with more pixels than it has units.
-    nominal: [f32; 2],
-    format: Option<DXGI_FORMAT>,
-    repeat: bool,
-    /// Whether the effect needs the picture again in the next frame.
-    lasting: bool,
-    surface: Option<Rc<Lent>>,
-    changed: bool,
-}
-
-impl Slot {
-    fn bound(&self) -> Option<Bound> {
-        let surface = self.surface.as_ref()?;
-        Some(Bound { clamped: !self.repeat, ..Bound::surface(surface) })
-    }
-
-    /// The surface to draw to. A lasting one starts empty.
-    fn surface(&mut self, scope: &Scope) -> Result<Rc<Lent>> {
-        if let Some(surface) = self.surface.as_ref().filter(|_| self.lasting) {
-            return Ok(surface.clone());
-        }
-        let surface = scope.pool.take(self.size, self.format.unwrap_or(scope.format), false)?;
-        if self.lasting {
-            unsafe { scope.painter.gpu.context.ClearRenderTargetView(&surface.target, &[0.0; 4]) };
-        }
-        self.surface = Some(surface.clone());
-        Ok(surface)
-    }
-}
-
-enum Step {
-    /// Draws to a picture of the effect, or makes the new picture of the layer.
-    Draw {
-        pass: Box<LayerPass>,
-        target: Option<usize>,
-    },
-    Copy {
-        source: usize,
-        target: usize,
-    },
-    Swap {
-        source: usize,
-        target: usize,
-    },
-}
-
-/// One effect of a layer.
-struct Chain {
-    steps: Vec<Step>,
-    buffers: Vec<Slot>,
-    /// Whether it goes on from its own pictures of the frame before, so that it never comes to a rest.
-    feedback: bool,
-    /// The step that makes the final picture, if nothing after it needs that picture. It can draw to the scene.
-    ending: Option<usize>,
-}
-
-/// How a pass is drawn that makes the new picture of a layer.
-struct Target<'a> {
-    /// The size of the picture.
-    size: [u32; 2],
-    nominal: [f32; 2],
-    /// The rectangle of the layer.
-    mesh: &'a Mesh,
-    /// The matrix that fits the rectangle into the picture.
-    fit: Matrix,
-    /// Where the rectangle is in the scene, for the pass that draws it there.
-    scene: Option<(Placement, Blending)>,
-}
-
-impl Chain {
-    fn load(
-        loader: &Loader,
-        world: &mut World,
-        object: usize,
-        index: usize,
-        nominal: [f32; 2],
-        size: [u32; 2],
-    ) -> Result<Self> {
-        let (id, description) = {
-            let object = &world.objects[object];
-            (object.id, object.effects()[index].clone())
-        };
-        let effect = Effect::load(loader.files, &description.file)?;
-        // The scene has one entry for each pass with a material. The commands in between do not count.
-        let mut materials = Vec::new();
-        for pass in &effect.passes {
-            if let EffectPass::Draw { material, .. } = pass {
-                let mut material = Material::load(loader.files, material)?;
-                if let Some(changes) = description.passes.get(materials.len()) {
-                    material.change(changes);
-                }
-                materials.push(material);
-            }
-        }
-        // Conditions are about the switches of the whole effect.
-        let mut switches = Combos::new();
-        for material in &materials {
-            let program = loader.library.program(loader.files, &material.shader)?;
-            switches.extend(program.combos.iter().cloned());
-        }
-        materials.iter().for_each(|material| switches.extend(material.combos.clone()));
-
-        let scale = [size[0] as f32 / nominal[0], size[1] as f32 / nominal[1]];
-        let buffers = effect.buffers.iter().filter(|buffer| buffer.conditions.allow(&switches)).map(|buffer| {
-            let nominal = buffer.size.of(nominal);
-            Slot {
-                name: buffer.name.clone(),
-                size: [
-                    (nominal[0] * scale[0]).round().max(1.0) as u32,
-                    (nominal[1] * scale[1]).round().max(1.0) as u32,
-                ],
-                nominal,
-                format: buffer.format,
-                repeat: buffer.repeat,
-                lasting: false,
-                surface: None,
-                changed: false,
-            }
-        });
-        let mut buffers: Vec<Slot> = buffers.collect();
-
-        let named = |name: &str| buffers.iter().position(|slot| slot.name == name);
-        let mut steps = Vec::new();
-        let mut materials = materials.iter().enumerate();
-        for pass in &effect.passes {
-            match pass {
-                EffectPass::Draw { target, bind, conditions, .. } => {
-                    let Some((number, material)) = materials.next() else { break };
-                    if !conditions.allow(&switches) {
-                        continue;
-                    }
-                    let bind = bind.iter().filter(|bind| bind.conditions.allow(&switches));
-                    let bind: Vec<_> = bind.map(|bind| (bind.slot, bind.name.clone())).collect();
-                    let place = PassPlace { effect: Some(index), pass: number };
-                    let owner = Owner { object, id, place, buffers: &buffers };
-                    let pass = Box::new(loader.pass(world, material, &owner, &bind, &[])?);
-                    let target = match target {
-                        Some(name) => Some(named(name).ok_or_else(|| format!("there is no picture {name}"))?),
-                        None => None,
-                    };
-                    steps.push(Step::Draw { pass, target });
-                }
-                EffectPass::Copy { source, target } | EffectPass::Swap { source, target } => {
-                    let Some((source, target)) = named(source).zip(named(target)) else { continue };
-                    steps.push(match pass {
-                        EffectPass::Copy { .. } => Step::Copy { source, target },
-                        _ => Step::Swap { source, target },
-                    });
-                }
-            }
-        }
-
-        // A picture that is read before it has been drawn is still the one of the frame before.
-        let mut written = vec![false; buffers.len()];
-        let mut lasting = vec![false; buffers.len()];
-        for step in &steps {
-            match step {
-                Step::Draw { pass, target } => {
-                    for input in pass.inputs.iter().flatten() {
-                        if let Input::Buffer(index) = input {
-                            lasting[*index] |= !written[*index];
-                        }
-                    }
-                    if let Some(target) = target {
-                        written[*target] = true;
-                    }
-                }
-                Step::Copy { source, target } => {
-                    lasting[*source] |= !written[*source];
-                    written[*target] = true;
-                }
-                // Both pictures go on with the contents of the other one.
-                Step::Swap { source, target } => (lasting[*source], lasting[*target]) = (true, true),
-            }
-        }
-        let feedback = lasting.contains(&true);
-        buffers.iter_mut().zip(lasting).for_each(|(buffer, lasting)| buffer.lasting = lasting);
-
-        let looks_back = |step: &Step| match step {
-            Step::Draw { pass, .. } => pass.inputs.iter().flatten().any(|input| matches!(input, Input::Previous)),
-            _ => false,
-        };
-        let ending = steps.iter().rposition(|step| matches!(step, Step::Draw { target: None, .. }));
-        let ending = ending.filter(|&index| !steps[index + 1..].iter().any(looks_back));
-        Ok(Self { steps, buffers, feedback, ending })
-    }
-
-    fn prepare(&mut self, scope: &Scope, drawn: &mut Drawn, target: &Target, mut changed: bool, behind: bool) -> bool {
-        for (index, step) in self.steps.iter_mut().enumerate() {
-            match step {
-                Step::Draw { pass, target: buffer } => {
-                    let scene = target.scene.filter(|_| Some(index) == self.ending);
-                    (drawn.model, drawn.view_projection) = match (scene, &buffer) {
-                        (Some((placement, _)), _) => (placement.model, placement.view_projection),
-                        (None, Some(_)) => (Matrix::IDENTITY, Matrix::IDENTITY),
-                        (None, None) => (Matrix::IDENTITY, target.fit),
-                    };
-                    pass.pass.blending = scene.map_or(Blending::Normal, |(_, blending)| blending);
-                    let news = News { previous: changed, behind, buffers: &self.buffers, nominal: target.nominal };
-                    let new = pass.prepare(scope, drawn, &news);
-                    match buffer {
-                        Some(buffer) => self.buffers[*buffer].changed = new,
-                        None => changed = new,
-                    }
-                }
-                Step::Copy { source, target } => self.buffers[*target].changed = self.buffers[*source].changed,
-                Step::Swap { source, target } => {
-                    (self.buffers[*source].changed, self.buffers[*target].changed) = (true, true);
-                }
-            }
-        }
-        changed | self.feedback
-    }
-
-    /// Turns `current` into the next picture, or draws it to the scene.
-    fn draw(&mut self, scope: &Scope, canvas: &mut Canvas, target: &Target, current: &mut Current) -> Result<()> {
-        for (index, step) in self.steps.iter_mut().enumerate() {
-            match step {
-                Step::Draw { pass, target: Some(buffer) } => {
-                    let surface = self.buffers[*buffer].surface(scope)?;
-                    let previous = current.bound();
-                    let given = Given { previous: previous.as_ref(), buffers: &self.buffers, image: 0 };
-                    pass.draw(scope, canvas, Some(&surface), given, &scope.painter.everything)?;
-                }
-                Step::Draw { pass, target: None } => {
-                    let previous = current.bound();
-                    let given = Given { previous: previous.as_ref(), buffers: &self.buffers, image: 0 };
-                    if target.scene.is_some() && Some(index) == self.ending {
-                        pass.draw(scope, canvas, None, given, target.mesh)?;
-                    } else {
-                        let surface = scope.pool.take(target.size, scope.format, false)?;
-                        pass.draw(scope, canvas, Some(&surface), given, target.mesh)?;
-                        *current = Current::Picture(surface);
-                    }
-                }
-                Step::Copy { source, target } => {
-                    let from = self.buffers[*source].surface(scope)?;
-                    let to = self.buffers[*target].surface(scope)?;
-                    unsafe { scope.painter.gpu.context.CopyResource(&to.texture, &from.texture) };
-                }
-                Step::Swap { source, target } => {
-                    let from = self.buffers[*source].surface.take();
-                    let to = std::mem::replace(&mut self.buffers[*target].surface, from);
-                    self.buffers[*source].surface = to;
-                }
-            }
-        }
-        for buffer in self.buffers.iter_mut().filter(|buffer| !buffer.lasting) {
-            buffer.surface = None;
-        }
-        Ok(())
-    }
-}
-
-/// The picture of a layer while it goes through the effects.
-enum Current {
-    Nothing,
-    /// The texture of the layer as it is in the file.
-    Texture(Arc<Texture>),
-    Picture(Rc<Lent>),
-}
-
-impl Current {
-    fn bound(&self) -> Option<Bound> {
-        match self {
-            Self::Nothing => None,
-            Self::Texture(texture) => Some(Bound { unfiltered: false, clamped: true, ..Bound::texture(texture, 0)? }),
-            Self::Picture(picture) => Some(Bound::surface(picture)),
-        }
-    }
-}
+/// The longest side of the picture of a text, in pixels.
+const LONGEST: f32 = 8192.0;
 
 /// How the first picture of a layer comes about.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Base {
-    /// From a texture or a color.
+    /// From a texture, a color or letters.
     Own,
     /// From what is behind the rectangle of the layer.
     Behind,
     /// From the whole screen.
     Screen,
+}
+
+/// Something that is drawn to the first picture of a layer.
+struct Part {
+    pass: LayerPass,
+    /// Without one, there is nothing to draw at the moment.
+    mesh: Option<Mesh>,
+}
+
+/// The parts of a text layer.
+const BACKGROUND: usize = 0;
+const LETTERS: usize = 1;
+const EMOJI: usize = 2;
+
+/// A text as it is on the graphics card.
+struct Written {
+    writing: Writing,
+    lines: Option<Lines>,
+    /// The number of pixels for one unit of the scene.
+    scale: f32,
+    /// Up to how many pixels away from the letters the shader can still see them.
+    margin: usize,
 }
 
 /// What the drawing of a layer consists of at the moment.
@@ -597,46 +69,115 @@ struct Plan {
     skip_base: bool,
     /// The finished picture is drawn to the scene in a pass of its own.
     finish: bool,
+    /// Nothing of the layer can be seen, because it is outside of the screen or transparent.
+    hidden: bool,
 }
 
 pub struct Layer {
     pub id: i64,
-    base: LayerPass,
+    parts: Vec<Part>,
     kind: Base,
     /// Whether the material shows its texture without changing anything about it.
     is_copy: bool,
     effects: Vec<Option<Chain>>,
+    /// Other layers whose pictures are used, each with the number of the effect that does it.
+    needs: Vec<(Option<usize>, i64)>,
     finish: Option<LayerPass>,
     /// The number of the mode with which the layer changes the colors behind it.
     pub blend_mode: i32,
     /// How the layer is put on top of the scene.
     blending: Blending,
+    /// The size of the picture in pixels, and the one that shaders are told.
     size: [u32; 2],
     nominal: [f32; 2],
-    /// The size of the rectangle, for which the two meshes are.
+    /// Whether the picture is as large as the rectangle, because no texture has a size of its own.
+    follows: bool,
+    /// The size of the rectangle in the scene.
     rectangle: [f32; 2],
     mesh: Mesh,
-    /// The same, for a texture with a border that does not belong to the picture.
-    padded: Mesh,
+    /// The part of the texture that is not only there to fill it up.
     end: [f32; 2],
     /// An animated texture, and the frame of it that is shown.
     sprite: Option<(Arc<Texture>, usize)>,
+    written: Option<Box<Written>>,
+    /// Whether something about the first picture changed that no value of a pass tells.
+    fresh: bool,
     plan: Plan,
     /// The number of steps at the beginning that make the same picture as before. The first picture is one of them.
     steady: usize,
     /// A picture that was kept, and after how many steps.
     kept: Option<(usize, Rc<Lent>)>,
+    /// The picture of this frame, from when others need it until it is drawn to the scene.
+    ready: Option<Current>,
     /// Whether other layers use the picture of this one.
     pub wanted: bool,
     fit: Matrix,
 }
 
+/// What differs between the kinds of layers when they are loaded.
+struct Start {
+    parts: Vec<Part>,
+    kind: Base,
+    is_copy: bool,
+    blending: Blending,
+    size: [u32; 2],
+    nominal: [f32; 2],
+    follows: bool,
+    rectangle: [f32; 2],
+    end: [f32; 2],
+    sprite: Option<(Arc<Texture>, usize)>,
+    written: Option<Box<Written>>,
+}
+
 impl Layer {
     pub fn load(loader: &Loader, world: &mut World, object: usize, wanted: bool) -> Result<(Self, Vec<String>)> {
-        let id = world.objects[object].id;
-        let object::Kind::Image(image) = &world.objects[object].kind else {
-            return Err("this object is not a picture".to_owned());
+        let start = match &world.objects[object].kind {
+            Kind::Image(_) => Self::load_picture(loader, world, object, wanted)?,
+            Kind::Text(_) => Self::load_text(loader, world, object)?,
+            _ => return Err("this object is neither a picture nor a text".to_owned()),
         };
+        let mut problems = Vec::new();
+        let files: Vec<_> = world.objects[object].effects().iter().map(|effect| effect.file.clone()).collect();
+        let mut effects = Vec::with_capacity(files.len());
+        for (index, file) in files.iter().enumerate() {
+            let chain = Chain::load(loader, world, object, index, start.nominal, start.size);
+            effects.push(chain.map_err(|error| problems.push(format!("effect {file}: {error}"))).ok());
+        }
+        let blend_mode = world.objects[object].look().map_or(0, |look| look.blend_mode);
+        let mut layer = Self {
+            id: world.objects[object].id,
+            parts: start.parts,
+            kind: start.kind,
+            is_copy: start.is_copy,
+            effects,
+            needs: Vec::new(),
+            finish: None,
+            blend_mode: 0,
+            blending: start.blending,
+            size: start.size,
+            nominal: start.nominal,
+            follows: start.follows,
+            rectangle: start.rectangle,
+            mesh: Mesh::rectangle(&loader.painter.gpu, start.rectangle, [1.0; 2])?,
+            end: start.end,
+            sprite: start.sprite,
+            written: start.written,
+            fresh: true,
+            plan: Plan::default(),
+            steady: 0,
+            kept: None,
+            ready: None,
+            wanted,
+            fit: fit(start.rectangle),
+        };
+        layer.find_needs();
+        layer.set_blend_mode(loader, world, object, blend_mode)?;
+        Ok((layer, problems))
+    }
+
+    fn load_picture(loader: &Loader, world: &mut World, object: usize, wanted: bool) -> Result<Start> {
+        let id = world.objects[object].id;
+        let Kind::Image(image) = &world.objects[object].kind else { return Err("this is not a picture".to_owned()) };
         let image = image.clone();
         let model = Model::load(loader.files, &image.model)?;
         let mut material = Material::load(loader.files, &model.material)?;
@@ -684,10 +225,10 @@ impl Layer {
             Some(picture) => (picture, picture),
             None if kind == Base::Screen => (rectangle, rectangle),
             None => {
-                let matrix = &world.objects[object].matrix;
-                let stretch = |row: usize| matrix.0[row][..3].iter().map(|part| part * part).sum::<f32>().sqrt();
-                let pixels = |axis: usize| rectangle[axis] * (stretch(axis) * loader.scale).clamp(0.25, 4.0);
-                (rectangle, [pixels(0).min(loader.screen[0] * 2.0), pixels(1).min(loader.screen[1] * 2.0)])
+                let [across, down] = stretch(&world.objects[object].matrix);
+                let pixels = |side: f32, stretch: f32| side * (stretch * loader.scale).clamp(0.25, 4.0);
+                let width = pixels(rectangle[0], across).min(loader.screen[0] * 2.0);
+                (rectangle, [width, pixels(rectangle[1], down).min(loader.screen[1] * 2.0)])
             }
         };
         let size = size.map(|side| (side.round() as u32).clamp(1, 16384));
@@ -719,39 +260,155 @@ impl Layer {
             }
             _ => [1.0, 1.0],
         };
-
-        let mut problems = Vec::new();
-        let mut effects = Vec::with_capacity(image.effects.len());
-        for (index, effect) in image.effects.iter().enumerate() {
-            let chain = Chain::load(loader, world, object, index, nominal, size);
-            effects.push(chain.map_err(|error| problems.push(format!("effect {}: {error}", effect.file))).ok());
-        }
-        let blending = if kind == Base::Screen { Blending::Normal } else { material.blending };
         let gpu = &loader.painter.gpu;
-        let mut layer = Self {
-            id,
-            base,
+        let mesh = match kind {
+            Base::Screen => loader.painter.everything.clone(),
+            _ => Mesh::rectangle(gpu, rectangle, end)?,
+        };
+        Ok(Start {
+            parts: vec![Part { pass: base, mesh: Some(mesh) }],
             kind,
             is_copy,
-            effects,
-            finish: None,
-            blend_mode: 0,
-            blending,
+            blending: if kind == Base::Screen { Blending::Normal } else { material.blending },
             size,
             nominal,
+            follows: picture.is_none(),
             rectangle,
-            mesh: Mesh::rectangle(gpu, rectangle, [1.0; 2])?,
-            padded: Mesh::rectangle(gpu, rectangle, end)?,
             end,
             sprite: texture.filter(|_| animated).map(|texture| (texture, 0)),
-            plan: Plan::default(),
-            steady: 0,
-            kept: None,
-            wanted,
-            fit: fit(rectangle),
+            written: None,
+        })
+    }
+
+    /// Gets the passes for text ready. The letters come later, with [`Layer::write`].
+    fn load_text(loader: &Loader, world: &mut World, object: usize) -> Result<Start> {
+        let id = world.objects[object].id;
+        let Kind::Text(text) = &world.objects[object].kind else { return Err("this is not a text".to_owned()) };
+        let writing = text.writing.clone();
+        let depth = if writing.depth_test && world.size.is_none() { "_depth" } else { "" };
+        let style = styles(&writing);
+        let letters = if writing.styled { "basefont_msdf" } else { "basefont" };
+        let owner = Owner { object, id, place: PassPlace { effect: None, pass: 0 }, buffers: &[] };
+        let mut part = |name: &str, combos: &[(&str, i32)]| {
+            let material = Material::load(loader.files, &format!("materials/fonts/{name}{depth}.json"))?;
+            Ok::<_, String>(Part { pass: loader.pass(world, &material, &owner, &[], combos)?, mesh: None })
         };
-        layer.set_blend_mode(loader, world, object, image.look.blend_mode)?;
-        Ok((layer, problems))
+        let parts = vec![part("fontbackground", &[])?, part(letters, &style)?, part("basefontrgba", &[])?];
+        let written = Written {
+            // Nothing is written yet, so that the first look at the text finds a difference.
+            writing: Writing { point_size: f32::NAN, ..writing },
+            lines: None,
+            scale: 1.0,
+            margin: 0,
+        };
+        Ok(Start {
+            parts,
+            kind: Base::Own,
+            is_copy: false,
+            blending: Blending::Translucent,
+            size: [1; 2],
+            nominal: [1.0; 2],
+            follows: true,
+            rectangle: [0.0; 2],
+            end: [1.0; 2],
+            sprite: None,
+            written: Some(Box::new(written)),
+        })
+    }
+
+    /// Writes a text again if anything about it changed. `scale` is the number of pixels for one unit of the scene.
+    /// Says whether that worked without loading the layer again.
+    pub fn write(
+        &mut self,
+        gpu: &Gpu,
+        fonts: &Fonts,
+        files: &Files,
+        object: &mut Object,
+        scale: f32,
+        problems: &mut Vec<String>,
+    ) -> bool {
+        let stretch = stretch(&object.matrix);
+        let name = &object.name;
+        let (Kind::Text(text), Some(written)) = (&mut object.kind, &mut self.written) else { return true };
+        let same = written.writing == text.writing;
+        let wanted = (stretch[0].max(stretch[1]) * scale).clamp(0.05, 8.0);
+        // Letters that grow a little do not have to be drawn again for that.
+        if same && wanted <= written.scale * 1.05 && wanted >= written.scale * 0.4 {
+            return true;
+        }
+        if styles(&written.writing) != styles(&text.writing) || written.writing.depth_test != text.writing.depth_test {
+            return false;
+        }
+        let mut report = |error: String| problems.push(format!("layer \"{name}\": {error}"));
+        if !same || written.lines.is_none() {
+            written.writing.clone_from(&text.writing);
+            written.lines = match fonts.arrange(files, &text.writing) {
+                Ok((lines, problem)) => {
+                    problem.map(&mut report);
+                    Some(lines)
+                }
+                Err(error) => {
+                    report(error);
+                    None
+                }
+            };
+        }
+        self.fresh = true;
+        self.parts.iter_mut().for_each(|part| part.mesh = None);
+        written.scale = wanted;
+        let writing = &written.writing;
+        text.look.alignment = format!("{} {}", writing.horizontal, writing.vertical);
+        text.look.size = written.lines.as_ref().map_or([0.0; 2], |lines| lines.size);
+        let [width, height] = text.look.size;
+        let mut whole = [width + 2.0 * writing.padding[0].max(0.0), height + 2.0 * writing.padding[1].max(0.0)];
+        if width <= 0.0 {
+            whole = [0.0; 2];
+        }
+        let Some(lines) = written.lines.as_ref().filter(|_| width > 0.0) else {
+            self.rectangle = whole;
+            return true;
+        };
+        let scale = lines.limit(wanted).min(LONGEST / whole[0].max(whole[1]));
+
+        let far = |on: bool, distance: f32| if on { distance.abs() } else { 0.0 };
+        let reach = far(writing.shadow, writing.shadow_radius)
+            + far(writing.shadow, writing.shadow_offset[0].abs().max(writing.shadow_offset[1].abs()));
+        let reach = far(writing.outline, writing.outline_width) + reach.max(far(writing.blur, writing.blur_radius));
+        written.margin = (reach * scale).ceil().clamp(2.0, 256.0) as usize;
+        let rasters = if writing.styled {
+            let letters = lines.draw_distances(scale, written.margin);
+            letters.and_then(|letters| Ok([letters, lines.draw(scale)?[1].take()]))
+        } else {
+            lines.draw(scale)
+        };
+        let rasters = rasters.map_err(&mut report).unwrap_or_default();
+        let show = |part: &mut Part, raster: &Raster| {
+            let bytes = raster.pixels.len() / (raster.width * raster.height).max(1) as usize;
+            let format = if bytes == 1 { Format::R8 } else { Format::Rgba8 };
+            let texture = Texture::from_pixels(gpu, "a text", [raster.width, raster.height], format, &raster.pixels)?;
+            let [left, top, right, bottom] = raster.area;
+            let area = [left - width / 2.0, height / 2.0 - top, right - width / 2.0, height / 2.0 - bottom];
+            part.mesh = Some(Mesh::area(gpu, area, [1.0; 2])?);
+            if let Some(input) = part.pass.inputs.first_mut() {
+                *input = Some(Input::Texture(Arc::new(texture)));
+            }
+            Ok::<_, String>(())
+        };
+        for (part, raster) in [LETTERS, EMOJI].into_iter().zip(&rasters) {
+            if let Some(raster) = raster
+                && let Err(error) = show(&mut self.parts[part], raster)
+            {
+                report(error);
+            }
+        }
+        let has_background = writing.background;
+        if let Err(error) = self.set_rectangle(gpu, whole, scale) {
+            report(error);
+        }
+        if has_background {
+            self.parts[BACKGROUND].mesh = Some(self.mesh.clone());
+        }
+        true
     }
 
     /// Gets the pass ready that draws the finished picture, as far as one is needed.
@@ -772,17 +429,29 @@ impl Layer {
         Ok(())
     }
 
-    /// The layers whose pictures this one needs.
-    pub fn needs(&self) -> impl Iterator<Item = i64> {
-        let steps = self.effects.iter().flatten().flat_map(|chain| &chain.steps);
-        let passes = steps.filter_map(|step| match step {
-            Step::Draw { pass, .. } => Some(&**pass),
-            _ => None,
-        });
-        passes.chain([&self.base]).flat_map(|pass| &pass.inputs).flatten().filter_map(|input| match input {
-            Input::Layer(id) => Some(*id),
-            _ => None,
-        })
+    fn find_needs(&mut self) {
+        let layers = |pass: &LayerPass| {
+            let layers = pass.inputs.iter().flatten().filter_map(|input| match input {
+                Input::Layer(id) => Some(*id),
+                _ => None,
+            });
+            layers.collect::<Vec<_>>()
+        };
+        let mut needs: Vec<_> = self.parts.iter().flat_map(|part| layers(&part.pass)).map(|id| (None, id)).collect();
+        for (number, chain) in self.effects.iter().enumerate() {
+            for step in chain.iter().flat_map(|chain| &chain.steps) {
+                if let Step::Draw { pass, .. } = step {
+                    needs.extend(layers(pass).into_iter().map(|id| (Some(number), id)));
+                }
+            }
+        }
+        self.needs = needs;
+    }
+
+    /// The layers whose pictures this one needs at the moment.
+    pub fn needs<'a>(&'a self, object: &'a Object) -> impl Iterator<Item = i64> + 'a {
+        let on = |effect: usize| object.effects().get(effect).is_some_and(|effect| effect.visible);
+        self.needs.iter().filter(move |(effect, _)| effect.is_none_or(on)).map(|&(_, id)| id)
     }
 
     /// Changes a value of a material.
@@ -797,7 +466,7 @@ impl Layer {
     }
 
     fn pass_mut(&mut self, place: PassPlace) -> Option<&mut LayerPass> {
-        let Some(effect) = place.effect else { return Some(&mut self.base) };
+        let Some(effect) = place.effect else { return self.parts.first_mut().map(|part| &mut part.pass) };
         let passes = self.effects.get_mut(effect)?.as_mut()?.steps.iter_mut().filter_map(|step| match step {
             Step::Draw { pass, .. } => Some(&mut **pass),
             _ => None,
@@ -805,22 +474,42 @@ impl Layer {
         passes.into_iter().nth(place.pass)
     }
 
-    fn resize(&mut self, gpu: &Gpu, size: [f32; 2]) -> Result<()> {
-        if self.rectangle == size || self.kind == Base::Screen {
+    /// Changes the rectangle, and the picture together with it if that has no size of its own.
+    fn set_rectangle(&mut self, gpu: &Gpu, rectangle: [f32; 2], scale: f32) -> Result<()> {
+        self.rectangle = rectangle;
+        self.fresh = true;
+        self.kept = None;
+        if rectangle.iter().any(|&side| side <= 0.0) {
             return Ok(());
         }
-        self.rectangle = size;
-        if !self.is_empty() {
-            self.mesh = Mesh::rectangle(gpu, size, [1.0; 2])?;
-            self.padded = Mesh::rectangle(gpu, size, self.end)?;
-            self.fit = fit(size);
+        self.mesh = Mesh::rectangle(gpu, rectangle, [1.0; 2])?;
+        self.fit = fit(rectangle);
+        if self.follows {
+            self.nominal = rectangle;
+            self.size = rectangle.map(|side| (side * scale).round().clamp(1.0, 16384.0) as u32);
+            self.effects.iter_mut().flatten().for_each(|chain| chain.resize(self.nominal, self.size));
+        }
+        Ok(())
+    }
+
+    /// Follows the size that a script gave to a picture.
+    fn resize(&mut self, gpu: &Gpu, size: [f32; 2]) -> Result<()> {
+        if self.rectangle == size || self.kind == Base::Screen || self.written.is_some() {
+            return Ok(());
+        }
+        let scale = if self.nominal[0] > 0.0 { self.size[0] as f32 / self.nominal[0] } else { 1.0 };
+        self.set_rectangle(gpu, size, scale)?;
+        if size.iter().all(|&side| side > 0.0) {
+            self.parts[0].mesh = Some(Mesh::rectangle(gpu, size, self.end)?);
         }
         Ok(())
     }
 
     /// Whether there is nothing to draw because the layer has no size, or only shows what is there already.
     fn is_empty(&self) -> bool {
-        self.rectangle.iter().any(|&side| side <= 0.0) || (self.kind != Base::Own && self.plan.active.is_empty())
+        self.rectangle.iter().any(|&side| side <= 0.0)
+            || (self.kind != Base::Own && self.plan.active.is_empty())
+            || self.parts.iter().all(|part| part.mesh.is_none())
     }
 
     /// Works out what the layer looks like in this frame. Says whether that differs from the frame before.
@@ -833,7 +522,6 @@ impl Layer {
         placement: Placement,
         behind: bool,
     ) -> Result<bool> {
-        let effects = object.effects();
         self.resize(&scope.painter.gpu, look.size)?;
         // A layer for the whole screen is always there, whatever the scene says about its place.
         let placement = match self.kind {
@@ -856,19 +544,35 @@ impl Layer {
             (drawn.rotation, drawn.translation) = texture.place(*shown);
         }
 
+        let effects = object.effects();
         let on =
             |index: &usize| self.effects[*index].is_some() && effects.get(*index).is_some_and(|effect| effect.visible);
         let active: Vec<_> = (0..self.effects.len()).filter(on).collect();
         let finish = self.finish.is_some();
         let untouched = drawn.color == [1.0; 4] && drawn.brightness == 1.0;
         let skip_base = self.is_copy && untouched && !(active.is_empty() && !finish);
-        let plan = Plan { active, skip_base, finish };
-        let mut changed = plan != self.plan;
-        if changed {
+        // Effects can make something of a transparent picture, so this is only sure without any of them.
+        let transparent = look.alpha <= 0.0
+            && active.is_empty()
+            && self.kind == Base::Own
+            && (self.blending != Blending::Normal || self.blend_mode != 0);
+        let hidden = transparent || is_outside(self.rectangle, &(placement.model * placement.view_projection));
+        let plan = Plan { active, skip_base, finish, hidden };
+        let mut changed = std::mem::take(&mut self.fresh);
+        let was_hidden = self.plan.hidden;
+        if plan != self.plan {
             self.plan = plan;
+            changed = true;
+        }
+        if changed {
             self.kept = None;
         }
         self.steady = 0;
+        if hidden && !self.wanted {
+            // It does not matter what happens until the layer comes back.
+            self.fresh = true;
+            return Ok(!was_hidden);
+        }
         if self.is_empty() {
             return Ok(changed);
         }
@@ -881,9 +585,27 @@ impl Layer {
                 Base::Own if direct => (placement.model, placement.view_projection),
                 Base::Own => (Matrix::IDENTITY, self.fit),
             };
-            self.base.pass.blending = if direct { self.blending } else { Blending::Normal };
+            if let Some(written) = &self.written {
+                drawn.render_vars = written.render_vars();
+            }
             let news = News { previous: false, behind, buffers: &[], nominal: self.nominal };
-            changed |= self.base.prepare(scope, &mut drawn, &news) | turned;
+            for (number, part) in self.parts.iter_mut().enumerate().filter(|(_, part)| part.mesh.is_some()) {
+                // The parts of a text lie on top of each other, also in a picture that starts empty.
+                part.pass.pass.blending = match (direct, number) {
+                    (true, _) => self.blending,
+                    (false, BACKGROUND) => Blending::Normal,
+                    (false, _) => Blending::Translucent,
+                };
+                let color = (drawn.color, drawn.brightness);
+                if let Some(written) = self.written.as_ref().filter(|_| number == BACKGROUND) {
+                    let [red, green, blue] = written.writing.background_color;
+                    drawn.color = [red, green, blue, look.alpha];
+                    drawn.brightness = written.writing.background_brightness;
+                }
+                changed |= part.pass.prepare(scope, &mut drawn, &news);
+                (drawn.color, drawn.brightness) = color;
+            }
+            changed |= turned;
         }
         if !changed {
             self.steady = 1;
@@ -906,6 +628,9 @@ impl Layer {
                 self.steady += 1;
             }
         }
+        if let Some(shared) = scope.pictures.borrow_mut().get_mut(&self.id) {
+            (shared.changed, shared.nominal) = (changed, self.nominal);
+        }
 
         if let Some(finish) = &mut self.finish {
             (drawn.model, drawn.view_projection) = (placement.model, placement.view_projection);
@@ -918,24 +643,28 @@ impl Layer {
         Ok(changed)
     }
 
-    /// Draws the layer to the scene, if it is `shown`. Otherwise only its picture is made for others.
-    pub fn draw(&mut self, scope: &Scope, canvas: &mut Canvas, shown: bool) -> Result<()> {
-        if self.is_empty() || (!shown && !self.wanted) {
-            return Ok(());
-        }
+    /// Draws the first picture, either to the scene or to a picture of its own.
+    fn draw_parts(&mut self, scope: &Scope, canvas: &mut Canvas, target: Option<&Lent>) -> Result<()> {
         let image = self.sprite.as_ref().and_then(|(texture, shown)| texture.frames.get(*shown));
-        let image = image.map_or(0, |frame| frame.image);
-        // The shader looks for the frame itself, so it wants to have the corners of the whole texture.
-        let base_mesh = match self.kind {
-            Base::Screen => &scope.painter.everything,
-            _ if self.sprite.is_some() => &self.mesh,
-            _ => &self.padded,
-        };
-        let given = Given { image, ..Given::default() };
-        if self.plan.active.is_empty() && !self.plan.finish {
-            return self.base.draw(scope, canvas, None, given, base_mesh);
+        let given = Given { image: image.map_or(0, |frame| frame.image), ..Given::default() };
+        if let Some(surface) = target.filter(|_| self.written.is_some()) {
+            unsafe { scope.painter.gpu.context.ClearRenderTargetView(&surface.target, &[0.0; 4]) };
         }
+        for part in &mut self.parts {
+            if let Some(mesh) = &part.mesh {
+                part.pass.draw(scope, canvas, target, given, mesh)?;
+            }
+        }
+        Ok(())
+    }
 
+    /// Goes through all steps, except for those whose result has been kept. If nothing else comes after them, the last
+    /// one draws to the scene, and there is no picture.
+    fn make(&mut self, scope: &Scope, canvas: &mut Canvas) -> Result<Current> {
+        if self.plan.active.is_empty() && !self.plan.finish {
+            self.draw_parts(scope, canvas, None)?;
+            return Ok(Current::Nothing);
+        }
         let mut current = Current::Nothing;
         let mut done = 0;
         if let Some((steps, picture)) = self.kept.take()
@@ -946,14 +675,14 @@ impl Layer {
             self.kept = Some((steps, picture));
         }
         if done == 0 {
-            if self.plan.skip_base {
-                if let Some(Input::Texture(texture)) = &self.base.inputs[0] {
-                    current = Current::Texture(texture.clone());
+            let texture = self.parts[0].pass.inputs.first().and_then(Option::as_ref);
+            match texture {
+                Some(Input::Texture(texture)) if self.plan.skip_base => current = Current::Texture(texture.clone()),
+                _ => {
+                    let surface = scope.pool.take(self.size, scope.format, false)?;
+                    self.draw_parts(scope, canvas, Some(&surface))?;
+                    current = Current::Picture(surface);
                 }
-            } else {
-                let surface = scope.pool.take(self.size, scope.format, false)?;
-                self.base.draw(scope, canvas, Some(&surface), given, base_mesh)?;
-                current = Current::Picture(surface);
             }
             done = 1;
         }
@@ -978,21 +707,41 @@ impl Layer {
                 self.kept = Some((steps, picture.clone()));
             }
         }
+        Ok(current)
+    }
 
-        if self.wanted {
-            // The texture itself would do, but others expect a picture.
-            if let Current::Texture(_) = &current {
-                let surface = scope.pool.take(self.size, scope.format, false)?;
-                self.base.draw(scope, canvas, Some(&surface), given, base_mesh)?;
-                current = Current::Picture(surface);
-            }
-            if let Current::Picture(picture) = &current
-                && let Some(shared) = scope.pictures.borrow_mut().get_mut(&self.id)
-            {
-                shared.picture = Some(picture.clone());
-            }
+    /// Makes the picture for other layers, which may need it before it is the turn of this one.
+    pub fn share(&mut self, scope: &Scope, canvas: &mut Canvas) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
         }
-        if shown && let Some(finish) = &mut self.finish {
+        let mut current = self.make(scope, canvas)?;
+        // The texture itself would do, but others expect a picture.
+        if let Current::Texture(_) = &current {
+            let surface = scope.pool.take(self.size, scope.format, false)?;
+            self.draw_parts(scope, canvas, Some(&surface))?;
+            current = Current::Picture(surface);
+        }
+        if let Current::Picture(picture) = &current
+            && let Some(shared) = scope.pictures.borrow_mut().get_mut(&self.id)
+        {
+            shared.picture = Some(picture.clone());
+        }
+        self.ready = Some(current);
+        Ok(())
+    }
+
+    /// Draws the layer to the scene.
+    pub fn draw(&mut self, scope: &Scope, canvas: &mut Canvas) -> Result<()> {
+        let ready = self.ready.take();
+        if self.is_empty() || self.plan.hidden {
+            return Ok(());
+        }
+        let current = match ready {
+            Some(current) => current,
+            None => self.make(scope, canvas)?,
+        };
+        if let Some(finish) = &mut self.finish {
             let previous = current.bound();
             let given = Given { previous: previous.as_ref(), ..Given::default() };
             finish.draw(scope, canvas, None, given, &self.mesh)?;
@@ -1010,7 +759,67 @@ impl Layer {
     }
 }
 
+impl Written {
+    /// What the font shader wants to know about outlines, shadows and soft edges.
+    fn render_vars(&self) -> [[f32; 4]; 5] {
+        let writing = &self.writing;
+        let pixels = |distance: f32| distance * self.scale;
+        let [red, green, blue] = writing.outline_color;
+        let shadow = writing.shadow_color;
+        let range = 2.0 * self.margin as f32;
+        [
+            [range, pixels(writing.outline_width), pixels(writing.blur_radius), pixels(writing.shadow_radius)],
+            [red, green, blue, pixels(writing.shadow_offset[0])],
+            [shadow[0], shadow[1], shadow[2], pixels(writing.shadow_offset[1])],
+            [writing.shadow_opacity, 0.0, 0.0, 0.0],
+            [0.0; 4],
+        ]
+    }
+}
+
+/// The switches of the font shader.
+fn styles(writing: &Writing) -> [(&'static str, i32); 3] {
+    let on = |wanted: bool| i32::from(writing.styled && wanted);
+    [
+        ("OUTLINE_ENABLED", on(writing.outline)),
+        ("BLUR_ENABLED", on(writing.blur)),
+        ("DROP_SHADOW_ENABLED", on(writing.shadow)),
+    ]
+}
+
+/// How much larger a matrix makes things in each direction.
+fn stretch(matrix: &Matrix) -> [f32; 2] {
+    [0, 1].map(|row| matrix.0[row][..3].iter().map(|part| part * part).sum::<f32>().sqrt())
+}
+
+/// Whether all of a rectangle is beyond the same edge of the screen.
+fn is_outside([width, height]: [f32; 2], matrix: &Matrix) -> bool {
+    let corners = [[-0.5, -0.5], [-0.5, 0.5], [0.5, -0.5], [0.5, 0.5]].map(|[x, y]| {
+        let (x, y) = (x * width, y * height);
+        let part = |column: usize| x * matrix.0[0][column] + y * matrix.0[1][column] + matrix.0[3][column];
+        [part(0), part(1), part(3)]
+    });
+    [0, 1].into_iter().any(|axis| {
+        corners.iter().all(|corner| corner[axis] >= corner[2])
+            || corners.iter().all(|corner| corner[axis] <= -corner[2])
+    })
+}
+
 /// The matrix that fits a rectangle around the middle into a picture.
 fn fit([width, height]: [f32; 2]) -> Matrix {
-    Matrix::orthographic(-width / 2.0, width / 2.0, -height / 2.0, height / 2.0, -1000.0, 1000.0)
+    let (x, y) = (width.max(1e-3) / 2.0, height.max(1e-3) / 2.0);
+    Matrix::orthographic(-x, x, -y, y, -1000.0, 1000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sees_what_is_outside() {
+        let screen = Matrix::orthographic(0.0, 100.0, 0.0, 50.0, -10.0, 10.0);
+        let outside = |x: f32, y: f32| is_outside([20.0, 10.0], &(Matrix::moved([x, y, 0.0]) * screen));
+        assert!(!outside(50.0, 25.0) && !outside(-9.0, 25.0) && !outside(50.0, 54.0));
+        assert!(outside(-10.0, 25.0) && outside(111.0, 25.0) && outside(50.0, 55.0) && outside(50.0, -6.0));
+    }
 }

@@ -91,12 +91,16 @@ pub static FLAT: [Element; 2] = [
 impl Mesh {
     /// A rectangle around the middle. The texture covers it from the top left corner until `end`.
     pub fn rectangle(gpu: &Gpu, [width, height]: [f32; 2], end: [f32; 2]) -> Result<Self> {
-        let (x, y) = (width / 2.0, height / 2.0);
+        Self::area(gpu, [-width / 2.0, height / 2.0, width / 2.0, -height / 2.0], end)
+    }
+
+    /// A rectangle that is given by its left, top, right and bottom edge.
+    pub fn area(gpu: &Gpu, [left, top, right, bottom]: [f32; 4], end: [f32; 2]) -> Result<Self> {
         let corners: [[f32; 5]; 4] = [
-            [-x, y, 0.0, 0.0, 0.0],
-            [-x, -y, 0.0, 0.0, end[1]],
-            [x, y, 0.0, end[0], 0.0],
-            [x, -y, 0.0, end[0], end[1]],
+            [left, top, 0.0, 0.0, 0.0],
+            [left, bottom, 0.0, 0.0, end[1]],
+            [right, top, 0.0, end[0], 0.0],
+            [right, bottom, 0.0, end[0], end[1]],
         ];
         let bytes: Vec<u8> = corners.iter().flatten().flat_map(|value| value.to_le_bytes()).collect();
         let vertices = gpu.buffer(D3D11_BIND_VERTEX_BUFFER, &bytes);

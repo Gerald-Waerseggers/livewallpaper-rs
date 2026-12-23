@@ -1,8 +1,9 @@
 //! Plays a scene.
 
 use super::canvas::Canvas;
+use super::chain::{Choices, Loader, Placement, Scope, Shared};
 use super::engine::Frame;
-use super::layer::{Choices, Layer, Loader, Placement, Scope, Shared};
+use super::layer::Layer;
 use super::pass::Painter;
 use super::pipeline::Library;
 use super::pool::Pool;
@@ -15,6 +16,7 @@ use crate::scene::math::Matrix;
 use crate::scene::object::Kind;
 use crate::scene::script::{Scripts, Storage};
 use crate::scene::shader::program::Combos;
+use crate::scene::text::Fonts;
 use crate::scene::value::Value;
 use crate::scene::world::World;
 use serde_json::json;
@@ -57,6 +59,8 @@ pub struct Scene {
     pool: Rc<Pool>,
     files: Rc<Files>,
     known: Known,
+    /// Only there when the scene has text.
+    fonts: Option<Rc<Fonts>>,
     pub world: World,
     scripts: Option<Scripts>,
     shortcuts: Vec<String>,
@@ -69,8 +73,8 @@ pub struct Scene {
     choices: Choices,
     /// The layers whose pictures are used by others.
     wanted: HashSet<i64>,
-    /// The objects that were drawn the last time, and the color behind them.
-    drawn: (Vec<usize>, [f32; 3]),
+    /// What was drawn the last time, and the color behind everything.
+    drawn: (Vec<Turn>, [f32; 3]),
     seconds: f64,
     /// Where the mouse is in the scene.
     cursor: [f32; 2],
@@ -105,6 +109,7 @@ impl Scene {
             library,
             pool: Pool::new(gpu),
             known: Known::default(),
+            fonts: None,
             things: Vec::new(),
             scripts,
             shortcuts: source.shortcuts,
@@ -202,7 +207,7 @@ impl Scene {
                 let object = &world.objects[index];
                 let (id, name) = (object.id, object.name.clone());
                 things[index] = match &object.kind {
-                    Kind::Image(_) => match Layer::load(&loader, world, index, wanted.contains(&id)) {
+                    Kind::Image(_) | Kind::Text(_) => match Layer::load(&loader, world, index, wanted.contains(&id)) {
                         Ok((layer, more)) => {
                             problems.extend(more.into_iter().map(|error| format!("layer \"{name}\", {error}")));
                             if wanted.contains(&id) {
@@ -253,6 +258,37 @@ impl Scene {
             }
         }
         self.load_shown();
+        if !self.write_texts() {
+            // A text that gets another style needs other shaders.
+            self.load_shown();
+            self.write_texts();
+        }
+    }
+
+    /// Writes all texts that changed. Says whether that is all, or some layers have to be loaded again for it.
+    fn write_texts(&mut self) -> bool {
+        let scale = self.scale() * self.world.general.zoom.max(0.01);
+        let mut complete = true;
+        let Self { painter, fonts, files, world, things, problems, .. } = self;
+        for (thing, object) in things.iter_mut().zip(&mut world.objects) {
+            let Thing::Layer(layer) = thing else { continue };
+            if !matches!(object.kind, Kind::Text(_)) || !(object.shown || layer.wanted) {
+                continue;
+            }
+            if fonts.is_none() {
+                match Fonts::new() {
+                    Ok(new) => *fonts = Some(Rc::new(new)),
+                    Err(error) => problems.push(error),
+                }
+            }
+            if let Some(fonts) = fonts
+                && !layer.write(&painter.gpu, fonts, files, object, scale, problems)
+            {
+                *thing = Thing::Waiting;
+                complete = false;
+            }
+        }
+        complete
     }
 
     /// What the scripts want to keep for the next time, if that changed.
@@ -285,37 +321,90 @@ impl Scene {
         frame.view_projection = frame.view * frame.projection;
     }
 
+    /// The order in which layers are drawn. A layer whose picture others use comes before the first of them, and once
+    /// more when it is its turn to be drawn to the scene.
+    fn turns(&self) -> Vec<Turn> {
+        let mut turns = Vec::with_capacity(self.world.order.len());
+        let mut shared = HashSet::new();
+        for &index in self.world.order.iter().filter(|&&index| self.world.objects[index].shown) {
+            self.share_first(index, &mut turns, &mut shared, 0);
+            if let Thing::Layer(_) = &self.things[index] {
+                turns.push(Turn::Draw(index));
+            }
+        }
+        turns
+    }
+
+    /// Adds the turns of the layers that a layer needs, and of itself if others need it.
+    fn share_first(&self, index: usize, turns: &mut Vec<Turn>, shared: &mut HashSet<usize>, depth: usize) {
+        let Thing::Layer(layer) = &self.things[index] else { return };
+        // Layers may need each other. Then one of them gets the picture from the frame before.
+        if depth > 20 || shared.contains(&index) {
+            return;
+        }
+        if layer.wanted {
+            shared.insert(index);
+        }
+        for id in layer.needs(&self.world.objects[index]) {
+            if let Some(other) = self.world.objects.iter().position(|object| object.id == id && !object.removed) {
+                self.share_first(other, turns, shared, depth + 1);
+            }
+        }
+        if layer.wanted {
+            turns.push(Turn::Share(index));
+        }
+    }
+
     /// Works out the next picture. Says whether it differs from the one before.
     pub fn prepare(&mut self) -> bool {
         self.look();
         let color = self.world.general.clear_color;
-        let mut changed = color != self.drawn.1;
-        let mut drawn = Vec::with_capacity(self.world.order.len());
+        let turns = self.turns();
+        let mut changed = color != self.drawn.1 || turns != self.drawn.0;
         let mut errors = Vec::new();
+        let edges = self.edges();
         let Self { painter, pool, frame, format, pictures, choices, world, things, .. } = self;
         let scope = Scope { painter, pool, frame, format: *format, pictures, choices };
-        for &index in &world.order {
+        let mut prepared = HashMap::new();
+        for turn in &turns {
+            let (index, shown) = match *turn {
+                Turn::Share(index) => (index, false),
+                Turn::Draw(index) => (index, true),
+            };
             let object = &world.objects[index];
-            let Thing::Layer(layer) = &mut things[index] else { continue };
-            if !object.shown && !layer.wanted {
+            let (Thing::Layer(layer), Some(look)) = (&mut things[index], object.look()) else { continue };
+            // What a shared layer looks like has been worked out when the first of the others needed it.
+            if let Some(new) = prepared.get(&index) {
+                changed |= shown && *new;
                 continue;
             }
-            let Some(look) = object.look() else { continue };
             let [x, y] = look.offset();
-            let placement =
-                Placement { model: Matrix::moved([x, y, 0.0]) * object.matrix, view_projection: frame.view_projection };
-            match layer.prepare(&scope, object, look, placement, changed) {
-                Ok(new) => changed |= new && object.shown,
-                Err(error) => errors.push(error),
+            let mut model = Matrix::moved([x, y, 0.0]) * object.matrix;
+            if let (Kind::Text(text), Some(edges)) = (&object.kind, edges) {
+                let [across, down] = anchor(&text.writing.anchor, edges, world.size.unwrap_or_default());
+                model = model * Matrix::moved([across, down, 0.0]);
             }
-            if object.shown {
-                drawn.push(index);
+            let placement = Placement { model, view_projection: frame.view_projection };
+            match layer.prepare(&scope, object, look, placement, changed) {
+                Ok(new) if shown => changed |= new,
+                Ok(new) => {
+                    prepared.insert(index, new);
+                }
+                Err(error) => errors.push(format!("layer \"{}\": {error}", object.name)),
             }
         }
-        let same = drawn == self.drawn.0;
-        self.drawn = (drawn, color);
+        self.drawn = (turns, color);
         self.problems.extend(errors);
-        changed || !same
+        changed
+    }
+
+    /// The left, bottom, right and top edge of what the screen shows of a flat scene.
+    fn edges(&self) -> Option<[f32; 4]> {
+        self.world.size?;
+        let corners = self.frame.projection.inverse();
+        let ([left, bottom, _], [right, top, _]) =
+            (corners.project([-1.0, -1.0, 0.5]), corners.project([1.0, 1.0, 0.5]));
+        Some([left, bottom, right, top])
     }
 
     /// Draws the picture that [`Scene::prepare`] worked out.
@@ -325,17 +414,49 @@ impl Scene {
         let scope = Scope { painter, pool, frame, format: *format, pictures, choices };
         let mut canvas = Canvas::new(surface.clone(), None);
         canvas.clear(painter, drawn.1);
-        for &index in &world.order {
-            let object = &world.objects[index];
-            if let Thing::Layer(layer) = &mut things[index]
-                && let Err(error) = layer.draw(&scope, &mut canvas, object.shown)
-            {
-                errors.push(format!("layer \"{}\": {error}", object.name));
+        for turn in &drawn.0 {
+            let (Turn::Share(index) | Turn::Draw(index)) = *turn;
+            let Thing::Layer(layer) = &mut things[index] else { continue };
+            let result = match turn {
+                Turn::Share(_) => layer.share(&scope, &mut canvas),
+                Turn::Draw(_) => layer.draw(&scope, &mut canvas),
+            };
+            if let Err(error) = result {
+                errors.push(format!("layer \"{}\": {error}", world.objects[index].name));
             }
         }
         pool.end_frame();
         self.problems.extend(errors);
     }
+}
+
+/// What is done with a layer in a frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Turn {
+    /// Its picture is made for other layers.
+    Share(usize),
+    /// It is drawn to the scene.
+    Draw(usize),
+}
+
+/// How far something has to move that keeps its distance from an edge of the screen.
+fn anchor(name: &str, [left, bottom, right, top]: [f32; 4], [width, height]: [f32; 2]) -> [f32; 2] {
+    let has = |side: &str| name.contains(side);
+    let across = if has("left") {
+        left
+    } else if has("right") {
+        right - width
+    } else {
+        (left + right - width) / 2.0
+    };
+    let up = if has("bottom") {
+        bottom
+    } else if has("top") {
+        top - height
+    } else {
+        (bottom + top - height) / 2.0
+    };
+    if name.is_empty() || name == "none" { [0.0; 2] } else { [across, up] }
 }
 
 /// The time of day from 0 to 1.

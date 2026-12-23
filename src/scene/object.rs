@@ -537,11 +537,18 @@ pub struct Effect {
 pub struct Text {
     pub look: Look,
     pub effects: Vec<Effect>,
+    pub writing: Writing,
+}
+
+/// What is written, and in which way.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Writing {
     pub text: String,
     pub font: String,
     pub point_size: f32,
     pub horizontal: String,
     pub vertical: String,
+    /// The edge or corner of the screen from which the text keeps its distance.
     pub anchor: String,
     pub block_align: bool,
     pub limit_rows: bool,
@@ -555,6 +562,8 @@ pub struct Text {
     pub background_color: [f32; 3],
     pub background_brightness: f32,
     pub depth_test: bool,
+    /// Whether the letters may have an outline, a shadow or soft edges.
+    pub styled: bool,
     pub outline: bool,
     pub outline_color: [f32; 3],
     pub outline_width: f32,
@@ -567,7 +576,43 @@ pub struct Text {
     pub blur_radius: f32,
 }
 
-properties!(Text {
+impl Default for Writing {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            font: String::new(),
+            point_size: 32.0,
+            horizontal: "center".to_owned(),
+            vertical: "center".to_owned(),
+            anchor: "none".to_owned(),
+            block_align: false,
+            limit_rows: false,
+            max_rows: 1,
+            limit_width: false,
+            max_width: 500.0,
+            ellipsis: false,
+            padding: [0.0; 2],
+            spacing: [0.0; 2],
+            background: false,
+            background_color: [0.0; 3],
+            background_brightness: 1.0,
+            depth_test: false,
+            styled: false,
+            outline: false,
+            outline_color: [0.0; 3],
+            outline_width: 1.0,
+            shadow: false,
+            shadow_color: [0.0; 3],
+            shadow_offset: [2.0; 2],
+            shadow_radius: 1.0,
+            shadow_opacity: 1.0,
+            blur: false,
+            blur_radius: 1.0,
+        }
+    }
+}
+
+properties!(Writing {
     "text" => text,
     "font" => font,
     "pointsize" => point_size,
@@ -586,6 +631,7 @@ properties!(Text {
     "backgroundcolor" => background_color,
     "backgroundbrightness" => background_brightness,
     "depthtest" => depth_test,
+    "msdf" => styled,
     "outline" => outline,
     "outlinecolor" => outline_color,
     "outlinethickness" => outline_width,
@@ -805,7 +851,7 @@ impl Object {
         self.set(name, value)
             || match &mut self.kind {
                 Kind::Image(image) => image.look.set(name, value),
-                Kind::Text(text) => text.set(name, value) || text.look.set(name, value),
+                Kind::Text(text) => text.writing.set(name, value) || text.look.set(name, value),
                 Kind::Particles(particles) => particles.instance.set(name, value),
                 Kind::Sound(sound) => sound.set(name, value),
                 Kind::Light(light) => light.set(name, value),
@@ -819,7 +865,7 @@ impl Object {
     pub fn property(&self, name: &str) -> Option<Value> {
         self.get(name).or_else(|| match &self.kind {
             Kind::Image(image) => image.look.get(name),
-            Kind::Text(text) => text.get(name).or_else(|| text.look.get(name)),
+            Kind::Text(text) => text.writing.get(name).or_else(|| text.look.get(name)),
             Kind::Particles(particles) => particles.instance.get(name),
             Kind::Sound(sound) => sound.get(name),
             Kind::Light(light) => light.get(name),

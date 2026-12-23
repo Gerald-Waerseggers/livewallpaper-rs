@@ -281,8 +281,6 @@ pub struct Drawn<'a> {
     pub color: [f32; 4],
     pub brightness: f32,
     pub render_vars: [[f32; 4]; 5],
-    /// The size of what is drawn to.
-    pub target: [f32; 2],
     /// The width and height of each texture, and of the picture inside it.
     pub resolutions: [[f32; 4]; 16],
     pub mips: [f32; 16],
@@ -305,7 +303,6 @@ impl Default for Drawn<'_> {
             color: [1.0; 4],
             brightness: 1.0,
             render_vars: [[0.0; 4]; 5],
-            target: [1.0; 2],
             resolutions: [[1.0; 4]; 16],
             mips: [0.0; 16],
             rotation: [1.0, 0.0, 0.0, 1.0],

@@ -12,5 +12,6 @@ pub mod render;
 pub mod script;
 pub mod shader;
 pub mod tex;
+pub mod text;
 pub mod value;
 pub mod world;
