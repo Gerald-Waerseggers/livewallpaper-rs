@@ -1,0 +1,5 @@
+# The Rust that builds this project. rustup reads this file and installs what is missing.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc"]
