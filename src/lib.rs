@@ -7,6 +7,7 @@ pub mod display;
 pub mod filter;
 pub mod gpu;
 pub mod mapped;
+pub mod media;
 pub mod picture;
 pub mod project;
 pub mod scene;

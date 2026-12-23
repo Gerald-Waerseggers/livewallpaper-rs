@@ -18,6 +18,11 @@ windows-numerics = "0.3"
 [dependencies.windows]
 version = "0.62"
 features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media",
+    "Media_Control",
+    "Storage_Streams",
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D_Common",

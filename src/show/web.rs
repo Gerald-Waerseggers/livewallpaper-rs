@@ -11,6 +11,7 @@ use crate::Result;
 use crate::audio::Listener;
 use crate::builtin::Builtin;
 use crate::gpu::{Gpu, Surface};
+use crate::media::{self, Cover, News, Song, Timeline};
 use crate::picture::Picture;
 use crate::scene::files::parse_json;
 use crate::scene::render::mouse::Pointer;
@@ -54,6 +55,9 @@ const ARGUMENTS: &str = concat!(
     "--enable-features=NetworkServiceInProcess2",
 );
 
+/// The picture of Wallpaper Engine for songs without one.
+const NO_COVER: &str = "materials/util/webthumbnailfallback.png";
+
 /// How long a page may take until it is shown in any case.
 const PATIENCE: Duration = Duration::from_secs(15);
 
@@ -70,6 +74,9 @@ pub struct Player {
     /// How often in a second the browser draws at most.
     speed: f64,
     listener: Option<Listener>,
+    media: Option<media::Listener>,
+    /// What is shown for songs that have no picture.
+    no_cover: PathBuf,
     /// The seconds since the page was told about the music.
     unheard: f32,
     opened: Instant,
@@ -92,6 +99,7 @@ struct State {
     /// Whether there is a new page since the last look.
     begun: Cell<bool>,
     wants_audio: Cell<bool>,
+    wants_media: Cell<bool>,
     /// The names of folders of which a page wants any file.
     questions: RefCell<Vec<String>>,
     /// Which window has the keyboard, if the page must not take it.
@@ -134,6 +142,8 @@ impl Player {
             on_desktop: order.spots.iter().any(|spot| spot.kind == SpotKind::Desktop),
             speed: order.options.fps,
             listener: None,
+            media: None,
+            no_cover: order.folders.assets.join(NO_COVER),
             unheard: 0.0,
             opened: Instant::now(),
         };
@@ -271,6 +281,37 @@ impl Player {
         }
     }
 
+    /// Tells the pages what the user listens to.
+    fn follow_media(&mut self) {
+        if !self.state.wants_media.get() {
+            self.media = None;
+            return;
+        }
+        for news in self.media.get_or_insert_default().news() {
+            match news {
+                News::Enabled(enabled) => self.tell("status", json!({ "enabled": enabled })),
+                News::Song(Song { title, subtitle, artist, album, album_artist, genres, kind }) => self.tell(
+                    "properties",
+                    json!({
+                        "title": title, "subTitle": subtitle, "artist": artist, "albumTitle": album,
+                        "albumArtist": album_artist, "genres": genres, "contentType": kind,
+                    }),
+                ),
+                News::Cover(cover) => {
+                    let instead = || Cover::new(std::fs::read(&self.no_cover).ok()?);
+                    match cover.or_else(|| instead().map(Into::into)) {
+                        Some(cover) => self.tell("thumbnail", describe(&cover)),
+                        None => self.tell("thumbnail", json!({})),
+                    }
+                }
+                News::Playback(playback) => self.tell("playback", json!({ "state": playback as u8 })),
+                News::Timeline(Timeline { position, duration }) => {
+                    self.tell("timeline", json!({ "position": position, "duration": duration }));
+                }
+            }
+        }
+    }
+
     /// Answers questions about the folders that the user has chosen, and looks for new files in them.
     fn follow_folders(&mut self) {
         for name in self.state.questions.take() {
@@ -288,6 +329,22 @@ impl Player {
     }
 }
 
+/// What pages get to know about a picture.
+fn describe(cover: &Cover) -> Json {
+    let color = |color: [f32; 3]| {
+        let [red, green, blue] = color.map(|value| (value * 255.0).round() as u8);
+        format!("rgb({red}, {green}, {blue})")
+    };
+    json!({
+        "thumbnail": cover.address(),
+        "primaryColor": color(cover.colors.primary),
+        "secondaryColor": color(cover.colors.secondary),
+        "tertiaryColor": color(cover.colors.tertiary),
+        "textColor": color(cover.colors.text),
+        "highContrastColor": color(cover.colors.contrast),
+    })
+}
+
 impl super::Player for Player {
     fn play(&mut self, stage: &Stage, seconds: f32) -> Result<()> {
         if let Some(error) = self.state.error.take() {
@@ -299,6 +356,7 @@ impl super::Player for Player {
         }
         self.follow_mouse(stage.pointer());
         self.follow_music(seconds);
+        self.follow_media();
         self.follow_folders();
         Ok(())
     }
@@ -559,6 +617,7 @@ impl State {
         if message["hello"] == true {
             // This page knows nothing yet.
             self.wants_audio.set(false);
+            self.wants_media.set(false);
             let known = Json::Object(self.known.borrow().clone()).to_string();
             _ = unsafe { page.PostWebMessageAsJson(&HSTRING::from(known)) };
         }
@@ -566,8 +625,10 @@ impl State {
             self.ready.set(self.ready.get() + 1);
             self.begun.set(true);
         }
-        if message["wants"] == "audio" {
-            self.wants_audio.set(true);
+        match message["wants"].as_str() {
+            Some("audio") => self.wants_audio.set(true),
+            Some("media") => self.wants_media.set(true),
+            _ => {}
         }
         if let Some(name) = message["random"].as_str() {
             self.questions.borrow_mut().push(name.to_owned());
