@@ -139,14 +139,9 @@ impl Stage {
         unsafe { self.compositor.Commit() }.map_err(lost)
     }
 
-    /// The place in the first window that a web page can draw to.
-    pub fn visual(&self) -> &IDCompositionVisual {
-        &self.panes[0].visual
-    }
-
-    /// The first window.
-    pub fn window(&self) -> HWND {
-        self.panes[0].window
+    /// The windows, and the places in them that something else can draw to, such as a web page.
+    pub fn places(&self) -> impl Iterator<Item = (HWND, &IDCompositionVisual)> {
+        self.panes.iter().map(|pane| (pane.window, &pane.visual))
     }
 
     /// Shows the windows, now that there is a picture in them.

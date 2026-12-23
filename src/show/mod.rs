@@ -10,6 +10,7 @@ pub mod scene;
 pub mod screen;
 pub mod stage;
 pub mod video;
+pub mod web;
 
 use crate::Result;
 use crate::builtin::Builtin;
@@ -101,6 +102,9 @@ pub trait Player {
 
     /// The volume goes from 0 to 1.
     fn set_volume(&mut self, volume: f32);
+
+    /// How many pictures in a second there should be at most, for players that draw by themselves.
+    fn set_speed(&mut self, _fps: f64) {}
 
     /// Stops everything that goes on by itself, such as sound, or starts it again.
     fn pause(&mut self, _paused: bool) {}
@@ -211,7 +215,12 @@ fn open(order: &Order, builtin: &Builtin, bell: &Arc<Bell>) -> Result<(Stage, Bo
             stage.set_content(Some(&player.content()))?;
             (stage, Box::new(player))
         }
-        kind => return Err(format!("wallpapers of the kind {kind:?} are not supported")),
+        Kind::Web => {
+            let stage = Stage::open(&order.spots, size)?;
+            let player = web::Player::open(order, size, builtin, &stage)?;
+            (stage, Box::new(player))
+        }
+        Kind::Application => return Err("programs cannot be wallpapers".to_owned()),
     })
 }
 
@@ -221,6 +230,7 @@ fn run(mut order: Order, commands: &Receiver<Command>, bell: &Arc<Bell>, tell: &
     stage.flip(builtin.flipped)?;
     let volume = |builtin: &Builtin, muted: bool| if muted { 0.0 } else { builtin.volume };
     player.set_volume(volume(&builtin, order.options.muted));
+    player.set_speed(order.options.fps);
     let failed = |error: windows::core::Error| format!("the wallpaper cannot be shown: {error}");
     let mut pace = Pace::new(order.options.fps, order.refresh).map_err(failed)?;
     pace.start();
@@ -255,7 +265,10 @@ fn run(mut order: Order, commands: &Receiver<Command>, bell: &Arc<Bell>, tell: &
                     order.options.muted = muted;
                     player.set_volume(volume(&builtin, muted));
                 }
-                Command::Fps(fps) => pace.set_speed(fps, order.refresh),
+                Command::Fps(fps) => {
+                    pace.set_speed(fps, order.refresh);
+                    player.set_speed(fps);
+                }
                 Command::Leave(transition) => {
                     let is_window = order.spots.iter().any(|spot| spot.kind != SpotKind::Desktop);
                     if !shown || is_window || !transition.is_visible() {
@@ -264,8 +277,8 @@ fn run(mut order: Order, commands: &Receiver<Command>, bell: &Arc<Bell>, tell: &
                     player.pause(true);
                     let (gpu, picture) = player.picture()?;
                     let leave = Leave::new(&gpu, &picture, &transition, &order.folders)?;
-                    drop(player);
-                    return leave.run(&stage, order.refresh);
+                    // The player has to stay until the first picture of the transition is there.
+                    return leave.run(&stage, order.refresh, || drop(player));
                 }
                 Command::Save(file) => {
                     let (gpu, picture) = player.picture()?;
@@ -309,8 +322,13 @@ fn run(mut order: Order, commands: &Receiver<Command>, bell: &Arc<Bell>, tell: &
 
 /// Waits until one of the handles is ready, and says which one. Messages for windows are handled on the way.
 fn wait(handles: &[HANDLE]) -> Option<usize> {
+    wait_until(handles, INFINITE)
+}
+
+/// The same, but it gives up after some milliseconds.
+fn wait_until(handles: &[HANDLE], limit: u32) -> Option<usize> {
     unsafe {
-        let ready = MsgWaitForMultipleObjectsEx(Some(handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let ready = MsgWaitForMultipleObjectsEx(Some(handles), limit, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         let mut message = MSG::default();
         while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
             _ = TranslateMessage(&message);

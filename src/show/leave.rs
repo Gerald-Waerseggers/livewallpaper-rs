@@ -151,12 +151,14 @@ impl Leave {
         Ok(Self { gpu: gpu.clone(), picture: copy, screen, effect, seconds: transition.seconds })
     }
 
-    /// Shows the transition, and returns when there is nothing left to see.
-    pub fn run(&self, stage: &Stage, refresh: f64) -> Result<()> {
+    /// Shows the transition, and returns when there is nothing left to see. `begin` is called as soon as the first
+    /// picture is on the screen, so that there is never a gap before it.
+    pub fn run(&self, stage: &Stage, refresh: f64, begin: impl FnOnce()) -> Result<()> {
         let failed = |error: windows::core::Error| format!("the transition cannot be shown: {error}");
         self.draw(0.0, self.screen.surface())?;
         self.screen.present()?;
         stage.set_content(Some(&self.screen.content()))?;
+        begin();
         let mut pace = Pace::new(120.0_f64.min(refresh), refresh).map_err(failed)?;
         let start = Instant::now();
         pace.start();
