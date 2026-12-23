@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::core::{BSTR, HRESULT, Interface, implement};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,9 +81,33 @@ fn explain(kind: usize, code: HRESULT) -> String {
     }
 }
 
+fn broken(error: windows::core::Error) -> String {
+    format!("the media engine of Windows does not start: {error}")
+}
+
 impl Video {
     /// Opens a file and starts to play it. `wake` is called when there is a new event.
     pub fn open(gpu: &Gpu, file: &Path, wake: impl Fn() + Send + 'static) -> Result<Self> {
+        let video = Self::new(gpu, wake)?;
+        // A plain path would be taken for a part of a web address if there is a # in it.
+        let source = BSTR::from(file.as_os_str().to_string_lossy().as_ref());
+        unsafe { video.engine.SetSource(&source).and_then(|()| video.engine.Load()) }.map_err(broken)?;
+        Ok(video)
+    }
+
+    /// Plays a file that is in memory.
+    pub fn read(gpu: &Gpu, data: &[u8], wake: impl Fn() + Send + 'static) -> Result<Self> {
+        let video = Self::new(gpu, wake)?;
+        let load = || unsafe {
+            let stream = SHCreateMemStream(Some(data)).ok_or_else(windows::core::Error::empty)?;
+            let bytes = MFCreateMFByteStreamOnStream(&stream)?;
+            video.engine.SetSourceFromByteStream(&bytes, &BSTR::from("video.mp4"))
+        };
+        load().map_err(broken)?;
+        Ok(video)
+    }
+
+    fn new(gpu: &Gpu, wake: impl Fn() + Send + 'static) -> Result<Self> {
         let (sender, events) = channel();
         let open = || unsafe {
             let platform = Platform::start()?;
@@ -102,12 +127,7 @@ impl Video {
             let engine: IMFMediaEngineEx = factory.CreateInstance(0, &attributes)?.cast()?;
             Ok(Self { engine, events, _manager: manager, _platform: platform })
         };
-        let failed = |error: windows::core::Error| format!("the media engine of Windows does not start: {error}");
-        let video = open().map_err(failed)?;
-        // A plain path would be taken for a part of a web address if there is a # in it.
-        let source = BSTR::from(file.as_os_str().to_string_lossy().as_ref());
-        unsafe { video.engine.SetSource(&source).and_then(|()| video.engine.Load()) }.map_err(failed)?;
-        Ok(video)
+        open().map_err(broken)
     }
 
     pub fn events(&self) -> impl Iterator<Item = Event> + '_ {

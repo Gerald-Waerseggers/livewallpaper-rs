@@ -6,6 +6,7 @@
 
 use super::canvas::Canvas;
 use super::chain::{Chain, Current, Given, Input, LayerPass, Loader, News, Owner, Placement, Scope, Step, Target};
+use super::choices::Choices;
 use super::engine::Drawn;
 use super::pass::Mesh;
 use super::pool::Lent;
@@ -13,7 +14,7 @@ use super::texture::Texture;
 use crate::Result;
 use crate::gpu::Gpu;
 use crate::scene::files::Files;
-use crate::scene::material::{Blending, Material, Model};
+use crate::scene::material::{Blending, Material, Model, UserTexture};
 use crate::scene::math::Matrix;
 use crate::scene::media;
 use crate::scene::object::{Kind, Look, Object, Writing};
@@ -100,6 +101,8 @@ pub struct Layer {
     /// An animated texture, and the frame of it that is shown.
     sprite: Option<(Arc<Texture>, usize)>,
     written: Option<Box<Written>>,
+    /// What the user or the music chooses for the first picture.
+    choice: Option<UserTexture>,
     /// Whether something about the first picture changed that no value of a pass tells.
     fresh: bool,
     plan: Plan,
@@ -127,6 +130,7 @@ struct Start {
     end: [f32; 2],
     sprite: Option<(Arc<Texture>, usize)>,
     written: Option<Box<Written>>,
+    choice: Option<UserTexture>,
 }
 
 impl Layer {
@@ -162,6 +166,7 @@ impl Layer {
             end: start.end,
             sprite: start.sprite,
             written: start.written,
+            choice: start.choice,
             fresh: true,
             plan: Plan::default(),
             steady: 0,
@@ -190,6 +195,22 @@ impl Layer {
             Some(Input::Texture(texture)) => Some(texture),
             _ => None,
         };
+        let size_of = |texture: &Arc<Texture>| match texture.frame_size {
+            Some(size) => size,
+            None => [texture.resolution[2], texture.resolution[3]],
+        };
+        let mut picture = texture.as_ref().map(size_of);
+        let natural = picture;
+        let choice = material.user_textures.first().cloned().flatten();
+        let chosen = match &choice {
+            Some(name) => loader.choose(world, name)?,
+            None => None,
+        };
+        if chosen.is_some() {
+            // The layer keeps its size on the screen, but not the number of pixels that its own picture had.
+            picture = None;
+        }
+        let texture = chosen.or(texture);
         let animated = texture.as_ref().is_some_and(|texture| !texture.frames.is_empty());
         if let Some(texture) = &texture
             && world.objects[object].playback.is_none()
@@ -203,10 +224,6 @@ impl Layer {
             _ => Base::Own,
         };
 
-        let picture = texture.as_ref().map(|texture| match texture.frame_size {
-            Some(size) => size,
-            None => [texture.resolution[2], texture.resolution[3]],
-        });
         let mut rectangle = image.look.size;
         let area = world.size.unwrap_or(loader.screen);
         if kind == Base::Screen {
@@ -214,7 +231,7 @@ impl Layer {
         } else if model.project {
             rectangle = area;
         } else if rectangle[0] < 0.0 || rectangle[1] < 0.0 {
-            rectangle = model.size.or(picture).unwrap_or(area);
+            rectangle = model.size.or(natural).unwrap_or(area);
         }
         if let Some(look) = world.objects[object].look_mut() {
             look.size = rectangle;
@@ -246,6 +263,7 @@ impl Layer {
             base.pass.pipeline.name.starts_with("genericimage") && material.combos.get(name).is_some_and(|&on| on != 0)
         };
         let is_copy = kind == Base::Own
+            && choice.is_none()
             && texture.as_ref().is_some_and(|texture| {
                 let [width, height, across, down] = texture.resolution;
                 !animated && (width, height) == (across, down)
@@ -277,6 +295,7 @@ impl Layer {
             end,
             sprite: texture.filter(|_| animated).map(|texture| (texture, 0)),
             written: None,
+            choice,
         })
     }
 
@@ -313,6 +332,7 @@ impl Layer {
             end: [1.0; 2],
             sprite: None,
             written: Some(Box::new(written)),
+            choice: None,
         })
     }
 
@@ -559,6 +579,7 @@ impl Layer {
         let hidden = transparent || is_outside(self.rectangle, &(placement.model * placement.view_projection));
         let plan = Plan { active, skip_base, finish, hidden };
         let mut changed = std::mem::take(&mut self.fresh);
+        changed |= self.texture().is_some_and(|texture| texture.is_fresh());
         let was_hidden = self.plan.hidden;
         if plan != self.plan {
             self.plan = plan;
@@ -747,6 +768,19 @@ impl Layer {
             finish.draw(scope, canvas, None, given, &self.mesh)?;
         }
         Ok(())
+    }
+
+    /// The texture of the scene that the first picture is made from.
+    pub fn texture(&self) -> Option<&Arc<Texture>> {
+        match self.parts.first()?.pass.inputs.first()? {
+            Some(Input::Texture(texture)) => Some(texture),
+            _ => None,
+        }
+    }
+
+    /// Whether the layer has to be loaded again because another picture was chosen for it.
+    pub fn is_outdated(&self, choices: &Choices) -> bool {
+        self.choice.as_ref().is_some_and(|name| choices.has_changed(name))
     }
 
     pub fn nominal(&self) -> [f32; 2] {

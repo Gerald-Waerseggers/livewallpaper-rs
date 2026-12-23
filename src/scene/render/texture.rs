@@ -1,13 +1,14 @@
 //! Textures on the graphics card. Several threads unpack them while the rest of the scene is being read.
 
 use crate::Result;
-use crate::gpu::{Gpu, Pixels};
+use crate::gpu::{Gpu, Pixels, Surface};
 use crate::picture::Picture;
 use crate::scene::files::Files;
 use crate::scene::tex::{self, Format, Frame, Packing};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
@@ -28,6 +29,9 @@ pub struct Texture {
     ends: Vec<f32>,
     /// The size of an animated picture.
     pub frame_size: Option<[f32; 2]>,
+    /// Whether it is a video, and whether that shows something else than in the frame before.
+    pub is_film: bool,
+    fresh: AtomicBool,
 }
 
 struct Views(Vec<ID3D11ShaderResourceView>);
@@ -59,6 +63,8 @@ impl Texture {
             ends: ends.collect(),
             frames: texture.frames.clone(),
             frame_size: frame_size.filter(|size| size[0] > 0.0 && size[1] > 0.0).or(first),
+            is_film: texture.packing == Packing::Mp4,
+            fresh: AtomicBool::new(false),
         }
     }
 
@@ -73,14 +79,44 @@ impl Texture {
     /// A texture that does not belong to a scene.
     pub fn load(gpu: &Gpu, path: &Path) -> Result<Self> {
         let data = std::fs::read(path).map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
-        let file = tex::Texture::read(&data)?;
-        let texture = Self::describe(&path.to_string_lossy(), &file);
+        Self::read(gpu, &path.to_string_lossy(), &data)
+    }
+
+    pub fn read(gpu: &Gpu, name: &str, data: &[u8]) -> Result<Self> {
+        let file = tex::Texture::read(data)?;
+        let texture = Self::describe(name, &file);
         texture.upload(gpu, &file)?;
         Ok(texture)
     }
 
-    pub fn from_picture(gpu: &Gpu, name: &str, picture: &Picture) -> Result<Self> {
-        Self::from_pixels(gpu, name, [picture.width, picture.height], Format::Rgba8, &picture.pixels)
+    /// Makes a texture that also looks good when it is much smaller on the screen.
+    pub fn from_picture(gpu: &Gpu, name: &str, Picture { width, height, pixels }: &Picture) -> Result<Self> {
+        let surface = gpu.surface(*width, *height, DXGI_FORMAT_R8G8B8A8_UNORM, true);
+        let surface = surface.map_err(|error| format!("{name} does not fit on the graphics card: {error}"))?;
+        unsafe {
+            gpu.context.UpdateSubresource(&surface.texture, 0, None, pixels.as_ptr().cast(), width * 4, 0);
+            gpu.context.GenerateMips(&surface.view);
+        }
+        Ok(Self::from_surface(name, &surface))
+    }
+
+    /// A texture with whatever is drawn to a surface.
+    pub fn from_surface(name: &str, surface: &Surface) -> Self {
+        let (width, height) = (surface.width as f32, surface.height as f32);
+        Self {
+            name: name.to_owned(),
+            views: OnceLock::from(Views(vec![surface.view.clone()])),
+            resolution: [width, height, width, height],
+            format: Format::Rgba8,
+            unfiltered: false,
+            clamped: true,
+            mips: surface.mips as usize,
+            frames: Vec::new(),
+            ends: Vec::new(),
+            frame_size: None,
+            is_film: false,
+            fresh: AtomicBool::new(false),
+        }
     }
 
     /// Makes a texture without smaller sizes from rows of pixels that follow each other without gaps.
@@ -106,7 +142,23 @@ impl Texture {
             frames: Vec::new(),
             ends: Vec::new(),
             frame_size: None,
+            is_film: false,
+            fresh: AtomicBool::new(false),
         })
+    }
+
+    /// Shows a surface from now on, if there is nothing else to see yet.
+    pub fn show(&self, surface: &Surface) {
+        _ = self.views.set(Views(vec![surface.view.clone()]));
+    }
+
+    /// Whether it shows something else than in the frame before.
+    pub fn is_fresh(&self) -> bool {
+        self.fresh.load(Ordering::Relaxed)
+    }
+
+    pub fn set_fresh(&self, fresh: bool) {
+        self.fresh.store(fresh, Ordering::Relaxed);
     }
 
     /// The picture that has a frame. Textures without frames only have the first one.
@@ -233,6 +285,13 @@ fn dxgi(format: Format) -> DXGI_FORMAT {
 #[derive(Default)]
 pub struct Known(RefCell<HashMap<String, Weak<Texture>>>);
 
+impl Known {
+    /// The textures that are videos.
+    pub fn films(&self) -> Vec<Arc<Texture>> {
+        self.0.borrow().values().filter_map(Weak::upgrade).filter(|texture| texture.is_film).collect()
+    }
+}
+
 /// Hands out textures by name. Their pixels arrive later.
 pub struct Textures<'a> {
     files: &'a Files,
@@ -284,7 +343,7 @@ fn unpack(gpu: &Shared, files: &Files, jobs: &Mutex<Receiver<Arc<Texture>>>, pro
     }
 }
 
-fn file_name(name: &str) -> String {
+pub fn file_name(name: &str) -> String {
     format!("materials/{name}.tex")
 }
 
@@ -304,7 +363,10 @@ impl Textures<'_> {
         };
         match load() {
             Ok(texture) => {
-                let _ = self.queue.send(texture.clone());
+                // Videos are unpacked while they are played.
+                if !texture.is_film {
+                    let _ = self.queue.send(texture.clone());
+                }
                 self.known.0.borrow_mut().insert(name.to_owned(), Arc::downgrade(&texture));
                 Some(texture)
             }

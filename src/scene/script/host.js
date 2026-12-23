@@ -500,6 +500,8 @@
 				if (typeof script.exports[name] === 'function') attempt(script, name, script.exports[name], event);
 			}
 		},
+		// Whether any script wants to hear about one of these things.
+		hears: (names) => scripts.some((script) => names.some((name) => typeof script.exports[name] === 'function')),
 		// The first time, these are all properties. Later they are only those that changed.
 		applyUserProperties(changed, from) {
 			const values = _Internal.convertUserProperties(changed);

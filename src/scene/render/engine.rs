@@ -3,6 +3,7 @@
 use crate::audio::Spectrum;
 use crate::scene::math::Matrix;
 use crate::scene::shader::compile::Constant;
+use std::cell::Cell;
 
 /// A value that the program knows. Most of them are described in the documentation for writing shaders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,6 +201,8 @@ pub struct Frame {
     pub pointer_down: bool,
     pub parallax: [f32; 2],
     pub spectrum: Spectrum,
+    /// Whether anything that was drawn asked for the music.
+    pub wants_music: Cell<bool>,
     /// The width and height in pixels.
     pub screen: [f32; 2],
     pub view: Matrix,
@@ -228,6 +231,7 @@ impl Default for Frame {
             pointer_down: false,
             parallax: [0.5; 2],
             spectrum: Spectrum::default(),
+            wants_music: Cell::new(false),
             screen: [1.0; 2],
             view: Matrix::IDENTITY,
             projection: Matrix::IDENTITY,
@@ -309,7 +313,10 @@ impl Drawn<'_> {
             Engine::PointerPositionLast => put(&frame.pointer_last),
             Engine::PointerState => put(&[f32::from(u8::from(frame.pointer_down)), 0.0, 0.0, 0.0]),
             Engine::ParallaxPosition => put(&frame.parallax),
-            Engine::Audio { bands, right } => write_array(constant, frame.spectrum.side(bands, right), 1, buffer),
+            Engine::Audio { bands, right } => {
+                frame.wants_music.set(true);
+                write_array(constant, frame.spectrum.side(bands, right), 1, buffer);
+            }
             Engine::Model => write_matrix(constant, &self.model, buffer),
             Engine::ModelInverse => write_matrix(constant, &self.model.inverse(), buffer),
             Engine::NormalModel => write_matrix(constant, &normals(&self.model), buffer),

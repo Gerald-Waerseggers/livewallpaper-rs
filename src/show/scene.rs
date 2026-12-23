@@ -138,6 +138,10 @@ impl super::Player for Player {
 
     fn set_volume(&mut self, _volume: f32) {}
 
+    fn pause(&mut self, paused: bool) {
+        self.scene.pause(paused);
+    }
+
     fn is_ready(&self) -> bool {
         self.ready
     }

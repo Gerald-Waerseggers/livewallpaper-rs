@@ -5,6 +5,7 @@
 //! stayed the same does not have to be drawn again.
 
 use super::canvas::Canvas;
+use super::choices::Choices;
 use super::engine::{Drawn, Frame};
 use super::pass::{Bound, Mesh, Painter, Pass};
 use super::pipeline::Library;
@@ -15,6 +16,7 @@ use crate::scene::files::Files;
 use crate::scene::material::{Blending, BufferSize, Effect, EffectPass, Material, UserTexture};
 use crate::scene::math::Matrix;
 use crate::scene::shader::program::Combos;
+use crate::scene::value::Value;
 use crate::scene::world::{PassPlace, Place, World};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -34,6 +36,7 @@ pub struct Loader<'a> {
     pub screen: [f32; 2],
     /// The number of pixels for one unit of the scene.
     pub scale: f32,
+    pub choices: &'a RefCell<Choices>,
 }
 
 /// What is the same for all layers in one frame.
@@ -52,22 +55,6 @@ pub struct Shared {
     pub picture: Option<Rc<Lent>>,
     pub nominal: [f32; 2],
     pub changed: bool,
-}
-
-/// The textures that the user or the music chose.
-#[derive(Default)]
-pub struct Choices(pub Vec<Choice>);
-
-pub struct Choice {
-    pub name: UserTexture,
-    pub texture: Option<Arc<Texture>>,
-    pub changed: bool,
-}
-
-impl Choices {
-    pub fn get(&self, name: &UserTexture) -> Option<&Choice> {
-        self.0.iter().find(|choice| choice.name == *name)
-    }
 }
 
 /// Where a layer is, and how the scene is seen.
@@ -135,6 +122,17 @@ impl Loader<'_> {
         }
     }
 
+    /// Gets the texture that the user or the music has chosen, if there is one.
+    pub fn choose(&self, world: &World, name: &UserTexture) -> Result<Option<Arc<Texture>>> {
+        let file = match name {
+            UserTexture::Property(name) => world.properties.get(name).map(Value::as_text).unwrap_or_default(),
+            UserTexture::Thumbnail { .. } => String::new(),
+        };
+        let mut choices = self.choices.borrow_mut();
+        choices.want(&self.painter.gpu, self.files, name, &file)?;
+        Ok(choices.get(name).cloned())
+    }
+
     /// Gets a material ready. `bind` has the pictures that an effect gives to it.
     pub fn pass(
         &self,
@@ -149,8 +147,9 @@ impl Loader<'_> {
         for (slot, name) in material.textures.iter().enumerate() {
             inputs[slot] = name.as_ref().and_then(|name| self.find(name, owner));
         }
-        for (slot, name) in material.user_textures.iter().enumerate() {
+        for (slot, name) in material.user_textures.iter().enumerate().filter(|(slot, _)| *slot < 16) {
             if let Some(name) = name {
+                self.choose(world, name)?;
                 let fallback = match inputs[slot].take() {
                     Some(Input::Texture(texture)) => Some(texture),
                     _ => None,
@@ -233,12 +232,13 @@ impl LayerPass {
                     let buffer = &news.buffers[*index];
                     (whole(buffer.nominal), 1, buffer.changed)
                 }
-                Some(Input::Texture(texture)) => (texture.resolution, texture.mips, false),
+                Some(Input::Texture(texture)) => (texture.resolution, texture.mips, texture.is_fresh()),
                 Some(Input::User(name, fallback)) => {
-                    let choice = scope.choices.get(name);
-                    let texture = choice.and_then(|choice| choice.texture.as_ref()).or(fallback.as_ref());
-                    let new = choice.is_some_and(|choice| choice.changed);
-                    texture.map_or(([1.0; 4], 1, new), |texture| (texture.resolution, texture.mips, new))
+                    let new = scope.choices.has_changed(name);
+                    let texture = scope.choices.get(name).or(fallback.as_ref());
+                    texture.map_or(([1.0; 4], 1, new), |texture| {
+                        (texture.resolution, texture.mips, new || texture.is_fresh())
+                    })
                 }
                 Some(Input::Layer(id)) => {
                     let pictures = scope.pictures.borrow();
@@ -279,8 +279,7 @@ impl LayerPass {
                 Some(Input::Buffer(index)) => buffers[*index].bound(),
                 Some(Input::Texture(texture)) => Bound::texture(texture, if slot == 0 { image } else { 0 }),
                 Some(Input::User(name, fallback)) => {
-                    let choice = scope.choices.get(name).and_then(|choice| choice.texture.as_ref());
-                    choice.or(fallback.as_ref()).and_then(|texture| Bound::texture(texture, 0))
+                    scope.choices.get(name).or(fallback.as_ref()).and_then(|texture| Bound::texture(texture, 0))
                 }
                 Some(Input::Layer(id)) => {
                     let pictures = scope.pictures.borrow();

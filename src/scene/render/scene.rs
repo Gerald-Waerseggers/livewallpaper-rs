@@ -2,7 +2,8 @@
 
 use super::camera::Camera;
 use super::canvas::Canvas;
-use super::chain::{Choices, Loader, Placement, Scope, Shared};
+use super::chain::{Loader, Placement, Scope, Shared};
+use super::choices::{Choices, Film};
 use super::engine::Frame;
 use super::layer::Layer;
 use super::mouse::{Mouse, Pointer};
@@ -11,12 +12,14 @@ use super::pipeline::Library;
 use super::pool::Pool;
 use super::texture::{Known, with_textures};
 use crate::Result;
+use crate::audio::{self, Spectrum};
 use crate::builtin::Builtin;
 use crate::gpu::{Gpu, Surface};
+use crate::media::{self, News, Song, Timeline};
 use crate::scene::files::Files;
 use crate::scene::material::Model;
 use crate::scene::math::Matrix;
-use crate::scene::object::{Kind, Look};
+use crate::scene::object::{Kind, Look, Medium};
 use crate::scene::script::{Scripts, Storage};
 use crate::scene::shader::program::Combos;
 use crate::scene::text::Fonts;
@@ -27,6 +30,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -74,6 +78,12 @@ pub struct Scene {
     frame: Frame,
     pictures: RefCell<HashMap<i64, Shared>>,
     choices: Choices,
+    /// The textures of the scene that are videos.
+    films: Vec<Film>,
+    music: Option<audio::Listener>,
+    /// The seconds since anything wanted to hear the music.
+    unheard: f32,
+    songs: Option<media::Listener>,
     /// The layers whose pictures are used by others.
     wanted: HashSet<i64>,
     /// What was drawn the last time, and the color behind everything.
@@ -125,6 +135,10 @@ impl Scene {
             frame: Frame::default(),
             pictures: RefCell::default(),
             choices: Choices::default(),
+            films: Vec::new(),
+            music: None,
+            unheard: 0.0,
+            songs: None,
             wanted: HashSet::new(),
             drawn: Default::default(),
             seconds: 0.0,
@@ -211,8 +225,9 @@ impl Scene {
         let screen = self.size.map(|side| side as f32);
         let scale = self.scale();
         let Self { painter, library, files, known, world, things, combos, problems, wanted, pictures, .. } = self;
+        let choices = RefCell::new(std::mem::take(&mut self.choices));
         let ((), errors) = with_textures(&painter.gpu, files, known, |textures| {
-            let loader = Loader { painter, files, library, textures, combos, screen, scale };
+            let loader = Loader { painter, files, library, textures, combos, screen, scale, choices: &choices };
             for index in missing {
                 let object = &world.objects[index];
                 let (id, name) = (object.id, object.name.clone());
@@ -238,6 +253,102 @@ impl Scene {
         problems.extend(errors);
         // The new layers have all of these values already.
         world.changes.clear();
+        self.choices = choices.into_inner();
+        for texture in known.films() {
+            let is_there = |film: &Film| film.texture.as_ref().is_some_and(|other| Arc::ptr_eq(other, &texture));
+            if !self.films.iter().any(is_there) {
+                match Film::from_texture(&painter.gpu, files, &texture) {
+                    Ok(film) => self.films.push(film),
+                    Err(error) => problems.push(format!("{}: {error}", texture.name)),
+                }
+            }
+        }
+    }
+
+    /// Goes on with the videos that play in textures.
+    fn play_films(&mut self) {
+        let Self { painter, things, world, films, problems, .. } = self;
+        films.retain_mut(|film| {
+            let Some(texture) = film.texture.clone() else { return false };
+            let shows = |thing: &Thing| match thing {
+                Thing::Layer(layer) => layer.texture().is_some_and(|other| Arc::ptr_eq(other, &texture)),
+                _ => false,
+            };
+            let playback = things.iter().zip(&mut world.objects).find(|(thing, _)| shows(thing));
+            let playback = playback.and_then(|(_, object)| object.playback.as_deref_mut());
+            let result = film.advance(&painter.gpu, playback.filter(|playback| playback.medium == Medium::Video));
+            if let Err(error) = &result {
+                problems.push(format!("{}: {error}", texture.name));
+            }
+            // Nothing else holds the texture when no layer needs it any more.
+            result.is_ok() && Arc::strong_count(&texture) > 2
+        });
+    }
+
+    /// Listens to the music as long as shaders or scripts want to know about it.
+    fn follow_music(&mut self, seconds: f32) {
+        let scripts = self.scripts.as_ref().is_some_and(Scripts::takes_music);
+        if self.frame.wants_music.replace(false) || scripts {
+            self.unheard = 0.0;
+            self.frame.spectrum = self.music.get_or_insert_default().listen(seconds);
+        } else if self.music.is_some() {
+            self.unheard += seconds;
+            if self.unheard > 5.0 {
+                self.music = None;
+                self.frame.spectrum = Spectrum::default();
+            }
+        }
+    }
+
+    /// Tells the scripts and the layers what the user listens to, if they want to know.
+    fn follow_songs(&mut self) {
+        if !self.scripts.as_ref().is_some_and(|scripts| scripts.hears_media) && !self.choices.wants_covers() {
+            return;
+        }
+        for news in self.songs.get_or_insert_default().news() {
+            let (name, value) = match news {
+                News::Enabled(enabled) => ("mediaStatusChanged", json!({ "enabled": enabled })),
+                News::Playback(playback) => ("mediaPlaybackChanged", json!({ "state": playback as u8 })),
+                News::Song(Song { title, subtitle, artist, album, album_artist, genres, kind }) => {
+                    let song = json!({
+                        "title": title, "subTitle": subtitle, "artist": artist, "albumTitle": album,
+                        "albumArtist": album_artist, "genres": genres, "contentType": kind,
+                    });
+                    ("mediaPropertiesChanged", song)
+                }
+                News::Timeline(Timeline { position, duration }) => {
+                    ("mediaTimelineChanged", json!({ "position": position, "duration": duration }))
+                }
+                News::Cover(cover) => {
+                    if let Err(error) = self.choices.show(&self.painter.gpu, cover.as_deref()) {
+                        self.problems.push(error);
+                    }
+                    let colors = cover.as_ref().map(|cover| cover.colors).unwrap_or_default();
+                    let text = |[red, green, blue]: [f32; 3]| format!("{red} {green} {blue}");
+                    let event = json!({
+                        "hasThumbnail": cover.is_some(),
+                        "primaryColor": text(colors.primary),
+                        "secondaryColor": text(colors.secondary),
+                        "tertiaryColor": text(colors.tertiary),
+                        "textColor": text(colors.text),
+                        "highContrastColor": text(colors.contrast),
+                    });
+                    ("mediaThumbnailChanged", event)
+                }
+            };
+            if let Some(scripts) = &mut self.scripts {
+                scripts.event(&mut self.world, name, value.to_string());
+            }
+        }
+    }
+
+    /// Stops everything that goes on without the scene, or lets it go on.
+    pub fn pause(&mut self, paused: bool) {
+        self.choices.pause(paused);
+        self.films.iter().for_each(|film| film.pause(paused));
+        if paused {
+            self.music = None;
+        }
     }
 
     /// The number of pixels for one unit of the scene.
@@ -267,6 +378,13 @@ impl Scene {
         self.camera.advance(&self.world, seconds, frame.time, self.pointer.place, self.builtin.parallax);
         self.look();
         self.world.animate(seconds);
+        self.follow_music(seconds);
+        let properties = &self.world.properties;
+        let file_of = |name: &str| properties.get(name).map(Value::as_text).unwrap_or_default();
+        let errors = self.choices.follow(&self.painter.gpu, &self.files, file_of);
+        self.problems.extend(errors);
+        self.follow_songs();
+        self.play_films();
         if let Some(scripts) = &mut self.scripts {
             let [x, y] = self.pointer.place;
             let [x, y, _] = self.frame.view_projection.inverse().project([x * 2.0 - 1.0, 1.0 - y * 2.0, 0.5]);
@@ -280,6 +398,11 @@ impl Scene {
         for change in std::mem::take(&mut self.world.changes) {
             if let Some(Thing::Layer(layer)) = self.things.get_mut(change.object) {
                 layer.set(change.pass, &change.name, &change.value);
+            }
+        }
+        for thing in &mut self.things {
+            if matches!(thing, Thing::Layer(layer) if layer.is_outdated(&self.choices)) {
+                *thing = Thing::Waiting;
             }
         }
         self.load_shown();

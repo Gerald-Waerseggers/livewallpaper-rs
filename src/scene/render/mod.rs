@@ -3,6 +3,7 @@
 pub mod camera;
 pub mod canvas;
 pub mod chain;
+pub mod choices;
 pub mod engine;
 pub mod layer;
 pub mod mouse;

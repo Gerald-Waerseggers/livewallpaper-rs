@@ -416,6 +416,13 @@ pub struct Colors {
     pub contrast: [f32; 3],
 }
 
+impl Default for Colors {
+    fn default() -> Self {
+        let [black, white] = [[0.0; 3], [1.0; 3]];
+        Self { primary: black, secondary: black, tertiary: black, text: white, contrast: white }
+    }
+}
+
 impl Colors {
     /// How many groups of similar colors are looked for.
     const GROUPS: usize = 6;
@@ -434,7 +441,7 @@ impl Colors {
             .map(|pixel| perceived([0, 1, 2].map(|channel| f32::from(pixel[channel]) / 255.0)))
             .collect();
         let mut groups = group(&points, Self::GROUPS);
-        groups.sort_by(|a, b| b.1.cmp(&a.1));
+        groups.sort_by_key(|group| std::cmp::Reverse(group.1));
         // The others have to be common, and differ from those that were chosen before.
         let mut chosen: Vec<[f32; 3]> = groups.first().map(|group| group.0).into_iter().collect();
         while !chosen.is_empty() && chosen.len() < 3 {

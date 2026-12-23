@@ -23,6 +23,8 @@ pub struct Host {
     pub messages: RefCell<Vec<String>>,
     pub storage: RefCell<Storage>,
     pub storage_changed: Cell<bool>,
+    /// Whether a script has asked for the music.
+    pub takes_music: Cell<bool>,
     files: Rc<Files>,
     now: RefCell<Now>,
 }
@@ -59,6 +61,7 @@ impl Host {
             messages: RefCell::default(),
             storage: RefCell::new(storage),
             storage_changed: Cell::new(false),
+            takes_music: Cell::new(false),
             files,
             now: RefCell::default(),
         }
@@ -424,6 +427,7 @@ impl Host {
                 })
             },
             "spectrum" => |host, size: usize, arrays: Rest<TypedArray<f32>>| {
+                host.takes_music.set(true);
                 let now = host.now.borrow();
                 let sides = [now.spectrum.side(size, false), now.spectrum.side(size, true)];
                 let [left, right, average] = arrays.0.as_slice() else { return };

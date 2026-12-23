@@ -46,7 +46,18 @@ pub struct Scripts {
     started: usize,
     /// What all scripts have been told, for those that come later.
     told: BTreeMap<&'static str, String>,
+    /// Whether any script wants to know about the songs that are played.
+    pub hears_media: bool,
 }
+
+/// The functions of scripts that are called for songs.
+const MEDIA: [&str; 5] = [
+    "mediaStatusChanged",
+    "mediaPlaybackChanged",
+    "mediaPropertiesChanged",
+    "mediaThumbnailChanged",
+    "mediaTimelineChanged",
+];
 
 impl Scripts {
     /// Gets ready for running scripts. The classes for them come from the files of Wallpaper Engine.
@@ -73,7 +84,7 @@ impl Scripts {
             };
             build().catch(&ctx).map_err(|error| format!("cannot run scripts: {error}"))
         })?;
-        Ok(Self { functions, context, host, deadline, known: 0, started: 0, told: BTreeMap::new() })
+        Ok(Self { functions, context, host, deadline, known: 0, started: 0, told: BTreeMap::new(), hears_media: false })
     }
 
     /// Lets something run that may read and change the scene.
@@ -113,6 +124,8 @@ impl Scripts {
             let from = self.started;
             let started = self.run(world, |_, functions| functions.get::<_, Function>("start")?.call((from,)));
             self.started = started.unwrap_or(from);
+            let hears = |_: &Ctx, functions: &Object| functions.get::<_, Function>("hears")?.call((MEDIA.to_vec(),));
+            self.hears_media |= self.run(world, hears).unwrap_or(false);
             for (name, value) in self.told.clone() {
                 self.tell(world, name, value, from);
             }
@@ -184,6 +197,11 @@ impl Scripts {
         self.run(world, |_, functions| {
             functions.get::<_, Function>("cursor")?.call::<_, ()>((name, layer, place, local))
         });
+    }
+
+    /// Whether any script has looked at the music since the last call.
+    pub fn takes_music(&self) -> bool {
+        self.host.takes_music.replace(false)
     }
 
     /// What scripts wrote to the log, and what went wrong in them.
