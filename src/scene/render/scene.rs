@@ -367,7 +367,8 @@ impl Scene {
     /// Works out the next picture. Says whether it differs from the one before.
     pub fn prepare(&mut self) -> bool {
         self.look();
-        let color = self.world.general.clear_color;
+        let Builtin { fit, bars, .. } = &self.builtin;
+        let color = if fit.has_bars() { *bars } else { self.world.general.clear_color };
         let turns = self.turns();
         let mut changed = color != self.drawn.1 || turns != self.drawn.0;
         let mut errors = Vec::new();

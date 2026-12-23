@@ -16,6 +16,8 @@ pub enum Kind {
     Scene,
     Video,
     Web,
+    /// A picture that does not move.
+    Picture,
     /// A program that draws to the desktop itself.
     Application,
 }
@@ -120,6 +122,7 @@ impl Project {
             "scene" => Kind::Scene,
             "video" => Kind::Video,
             "web" => Kind::Web,
+            "picture" | "image" => Kind::Picture,
             "application" => Kind::Application,
             _ => file.as_deref().and_then(Kind::of).unwrap_or_default(),
         };
@@ -172,6 +175,7 @@ impl Kind {
             "pkg" | "json" => Self::Scene,
             "mp4" | "webm" | "mov" | "mkv" | "avi" | "wmv" | "m4v" => Self::Video,
             "html" | "htm" => Self::Web,
+            "jpg" | "jpeg" | "png" | "bmp" | "webp" | "heic" | "avif" | "jxr" | "tif" | "tiff" | "gif" => Self::Picture,
             "exe" => Self::Application,
             _ => return None,
         })

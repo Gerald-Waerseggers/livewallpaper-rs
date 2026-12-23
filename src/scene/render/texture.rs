@@ -70,6 +70,15 @@ impl Texture {
         Self::from_picture(gpu, &path.to_string_lossy(), &picture)
     }
 
+    /// A texture that does not belong to a scene.
+    pub fn load(gpu: &Gpu, path: &Path) -> Result<Self> {
+        let data = std::fs::read(path).map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
+        let file = tex::Texture::read(&data)?;
+        let texture = Self::describe(&path.to_string_lossy(), &file);
+        texture.upload(gpu, &file)?;
+        Ok(texture)
+    }
+
     pub fn from_picture(gpu: &Gpu, name: &str, picture: &Picture) -> Result<Self> {
         Self::from_pixels(gpu, name, [picture.width, picture.height], Format::Rgba8, &picture.pixels)
     }

@@ -1,0 +1,3 @@
+// The icon of both programs, for Explorer, the Start menu and the place next to the clock (see build.rs).
+1 ICON "livewallpaper-rs.ico"
+1 24 "program.manifest"
