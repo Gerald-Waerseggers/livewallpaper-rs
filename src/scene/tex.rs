@@ -91,6 +91,11 @@ impl Flags {
     pub fn animated(self) -> bool {
         self.0 & 4 != 0
     }
+
+    /// The texture is a cube of colors. Its slices are next to each other in the picture.
+    fn cube(self) -> bool {
+        self.0 & 0x40 != 0
+    }
 }
 
 /// How the pixels in the file are packed.
@@ -112,6 +117,8 @@ pub struct Texture<'a> {
     /// The size of the picture in the top left corner.
     pub image_width: u32,
     pub image_height: u32,
+    /// The number of slices of a texture with three dimensions, and 1 for all others.
+    pub depth: u32,
     pub packing: Packing,
     pub images: Vec<Vec<Mip<'a>>>,
     pub frames: Vec<Frame>,
@@ -147,7 +154,8 @@ impl<'a> Texture<'a> {
         let format = Format::new(reader.u32()?)?;
         let flags = Flags(reader.u32()?);
         let [width, height, image_width, image_height] = [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?];
-        // The average colour of the picture, which nothing here needs.
+        let depth = if flags.cube() { reader.u32()?.max(1) } else { 1 };
+        // The average color of the picture, which nothing here needs.
         reader.u32()?;
 
         let version = reader.mark("TEXB")?;
@@ -163,7 +171,8 @@ impl<'a> Texture<'a> {
         let mut images = Vec::with_capacity(count);
         for _ in 0..count {
             let mips = reader.count(8)?;
-            images.push((0..mips).map(|_| Mip::read(reader, version, packing)).collect::<Result<Vec<_>>>()?);
+            let mips = (0..mips).map(|_| Mip::read(reader, version, packing, flags.cube()));
+            images.push(mips.collect::<Result<Vec<_>>>()?);
         }
 
         let mut frames = Vec::new();
@@ -178,12 +187,12 @@ impl<'a> Texture<'a> {
                 frames.push(Frame::read(reader, version)?);
             }
         }
-        Ok(Self { format, flags, width, height, image_width, image_height, packing, images, frames, frame_size })
+        Ok(Self { format, flags, width, height, image_width, image_height, depth, packing, images, frames, frame_size })
     }
 }
 
 impl<'a> Mip<'a> {
-    fn read(reader: &mut Reader<'a>, version: u32, packing: Packing) -> Result<Self> {
+    fn read(reader: &mut Reader<'a>, version: u32, packing: Packing, cube: bool) -> Result<Self> {
         if version >= 4 && packing == Packing::Mp4 {
             // Two numbers, a condition as JSON text and another number.
             reader.u32()?;
@@ -192,6 +201,9 @@ impl<'a> Mip<'a> {
             reader.u32()?;
         }
         let (width, height) = (reader.u32()?, reader.u32()?);
+        if cube {
+            reader.u32()?;
+        }
         let unpacked = if version >= 2 {
             let packed = reader.u32()? == 1;
             let size = reader.u32()? as usize;

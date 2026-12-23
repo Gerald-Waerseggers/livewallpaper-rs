@@ -1,7 +1,9 @@
-//! Plays live wallpapers on the Windows desktop.
+//! Plays live wallpapers from the Steam Workshop on the Windows desktop.
 
+pub mod gpu;
 pub mod mapped;
+pub mod picture;
 pub mod scene;
 
-/// Errors are plain text: they end up in the log or in a message to the user.
+/// Errors are texts for the log and for the settings window.
 pub type Result<T> = std::result::Result<T, String>;

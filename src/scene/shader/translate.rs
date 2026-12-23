@@ -142,7 +142,8 @@ const REPLACEABLE: [&str; 9] = [
 ];
 
 /// The names for the values of a vertex. The rest of the attribute's name says which type it has.
-fn semantic(attribute: &str) -> Option<String> {
+/// The name that Direct3D uses for something that the shader reads from the corners of a mesh.
+pub fn semantic(attribute: &str) -> Option<String> {
     let name = attribute.strip_prefix("a_")?;
     if let Some(rest) = name.strip_prefix("TexCoord") {
         let set = rest.rsplit_once('C').map_or(Some(0), |(_, number)| number.parse::<u32>().ok())?;

@@ -11,7 +11,7 @@ use std::ffi::{CStr, CString, c_void};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D::{D3D_SVT_FLOAT, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_SHADER_BUFFER_DESC, D3D11_SHADER_DESC, D3D11_SHADER_INPUT_BIND_DESC, D3D11_SHADER_TYPE_DESC,
     D3D11_SHADER_VARIABLE_DESC, ID3D11ShaderReflection,
@@ -41,10 +41,12 @@ pub struct Constant {
     pub rows: usize,
     /// The number of elements of an array, and otherwise zero.
     pub elements: usize,
+    /// Whether the value is a whole number instead of one with a decimal point.
+    pub whole: bool,
 }
 
 /// Increase this when the same HLSL should give another result than before.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Compiles `hlsl`, or takes the result from an earlier time out of `folder`.
 pub fn compile(hlsl: &str, stage: Stage, folder: Option<&PathBuf>) -> Result<Compiled> {
@@ -214,6 +216,7 @@ impl Compiler {
                 columns: kind.Columns as usize,
                 rows: kind.Rows as usize,
                 elements: kind.Elements as usize,
+                whole: kind.Type != D3D_SVT_FLOAT,
             });
         }
         Ok(shader)

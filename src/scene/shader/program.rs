@@ -43,6 +43,10 @@ pub struct Sampler {
     pub default: Option<String>,
     /// The switch that turns on when the material has one.
     pub combo: Option<String>,
+    /// The switches that this one is for: it stays off without them.
+    pub require: Vec<(String, i32)>,
+    /// Whether one of those is enough.
+    pub require_any: bool,
     /// Whether the shader wants to know the pixel format, as `TEX1FORMAT`.
     pub wants_format: bool,
 }
@@ -120,21 +124,46 @@ impl Program {
 
     fn sampler(&mut self, slot: usize, json: &Value) {
         let text = |name: &str| json[name].as_str().filter(|text| !text.is_empty()).map(str::to_owned);
+        let require = json["require"].as_object().into_iter().flatten();
         let sampler = Sampler {
             slot,
             default: text("default"),
             combo: text("combo").map(|name| name.to_uppercase()),
+            require: require.map(|(name, value)| (name.to_uppercase(), value.as_i64().unwrap_or(1) as i32)).collect(),
+            require_any: json["requireany"].as_bool().unwrap_or_default(),
             wants_format: json["formatcombo"].as_bool().unwrap_or_default(),
         };
         // Both stages may use the same texture, and only one of them has to say more about it.
         match self.samplers.iter_mut().find(|sampler| sampler.slot == slot) {
             Some(known) => {
                 known.default = known.default.take().or(sampler.default);
-                known.combo = known.combo.take().or(sampler.combo);
+                if known.combo.is_none() {
+                    known.combo = sampler.combo;
+                    known.require = sampler.require;
+                    known.require_any = sampler.require_any;
+                }
                 known.wants_format |= sampler.wants_format;
             }
             None => self.samplers.push(sampler),
         }
+    }
+
+    /// Works out all switches from those of a material and from the places that have a texture.
+    pub fn choose(&self, chosen: &Combos, has_texture: impl Fn(usize) -> bool) -> Combos {
+        let mut combos: Combos = self.combos.iter().cloned().collect();
+        combos.extend(chosen.iter().map(|(name, value)| (name.to_uppercase(), *value)));
+        for sampler in &self.samplers {
+            let Some(name) = &sampler.combo else { continue };
+            let on = |(name, value): &(String, i32)| combos.get(name).copied().unwrap_or_default() == *value;
+            let allowed = match sampler.require_any {
+                true => sampler.require.is_empty() || sampler.require.iter().any(on),
+                false => sampler.require.iter().all(on),
+            };
+            if allowed && has_texture(sampler.slot) {
+                combos.insert(name.clone(), 1);
+            }
+        }
+        combos
     }
 
     /// Translates the shader for one combination. `combos` holds the switches that differ from the usual ones.
