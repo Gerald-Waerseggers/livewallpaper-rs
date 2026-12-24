@@ -6,7 +6,7 @@ use super::stage::Stage;
 use crate::Result;
 use crate::builtin::Builtin;
 use crate::filter::Paint;
-use crate::gpu::{Gpu, Surface};
+use crate::gpu::{Gpu, Pixels, Surface};
 use crate::picture::Picture;
 use crate::scene::value::Value;
 use std::collections::BTreeMap;
@@ -54,11 +54,11 @@ impl Player {
         let Picture { width, height, pixels } = Picture::decode_within(&data, 16384)?;
         let surface = self.gpu.surface(width, height, FORMAT, true);
         let surface = surface.map_err(|error| format!("there is no memory for the picture: {error}"))?;
-        let context = &self.gpu.context;
-        unsafe {
-            context.UpdateSubresource(&surface.texture, 0, None, pixels.as_ptr().cast(), width * 4, 0);
-            context.GenerateMips(&surface.view);
-        }
+        let pixels = Pixels { data: &pixels, pitch: width as usize * 4, slice: 0 };
+        let written = self.gpu.write(&surface, &pixels);
+        written.map_err(|error| format!("the picture cannot be brought to the graphics card: {error}"))?;
+        self.gpu.tidy();
+        unsafe { self.gpu.context.GenerateMips(&surface.view) };
         Ok(surface)
     }
 

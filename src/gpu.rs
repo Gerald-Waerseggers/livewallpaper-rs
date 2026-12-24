@@ -1,6 +1,8 @@
 //! The graphics card: a Direct3D 11 device and the few kinds of things that are made with it.
 
+use crate::upload::{Block, Strips};
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -13,6 +15,7 @@ use windows::core::{Interface, Result};
 pub struct Gpu {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
+    strips: Arc<Strips>,
 }
 
 /// A picture on the graphics card that can be drawn to and read from.
@@ -75,7 +78,7 @@ impl Gpu {
         let context = context.ok_or_else(windows::core::Error::empty)?;
         // Media Foundation uses the device from threads of its own.
         let _ = unsafe { context.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true) };
-        Ok(Self { device, context })
+        Ok(Self { device, context, strips: Arc::default() })
     }
 
     pub fn surface(&self, width: u32, height: u32, format: DXGI_FORMAT, mipmapped: bool) -> Result<Surface> {
@@ -126,7 +129,7 @@ impl Gpu {
         made(|view| unsafe { self.device.CreateDepthStencilView(&texture, None, Some(view)) })
     }
 
-    /// Makes a texture that never changes from the pixels of all its levels.
+    /// Makes a texture from the pixels of all its levels.
     pub fn texture(
         &self,
         width: u32,
@@ -141,15 +144,25 @@ impl Gpu {
             ArraySize: 1,
             Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_IMMUTABLE,
+            Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let levels: Vec<_> = levels.iter().map(Pixels::description).collect();
-        let data = Some(levels.as_ptr());
-        let texture = made(|texture| unsafe { self.device.CreateTexture2D(&description, data, Some(texture)) })?;
+        let texture = made(|texture| unsafe { self.device.CreateTexture2D(&description, None, Some(texture)) })?;
+        self.strips.bring(self, &texture, [width, height], format, levels)?;
         made(|view| unsafe { self.device.CreateShaderResourceView(&texture, None, Some(view)) })
+    }
+
+    /// Replaces the largest level of a surface.
+    pub fn write(&self, surface: &Surface, pixels: &Pixels) -> Result<()> {
+        let Surface { texture, width, height, format, .. } = surface;
+        self.strips.bring(self, texture, [*width, *height], *format, std::slice::from_ref(pixels))
+    }
+
+    /// Frees what is only there to make textures, when no more of them are needed for a while.
+    pub fn tidy(&self) {
+        self.strips.clear();
     }
 
     /// Makes a texture with three dimensions, which is how colors are looked up by their red, green and blue.
@@ -166,7 +179,11 @@ impl Gpu {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let data = pixels.description();
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.data.as_ptr().cast(),
+            SysMemPitch: pixels.pitch as u32,
+            SysMemSlicePitch: pixels.slice as u32,
+        };
         let texture = made(|texture| unsafe { self.device.CreateTexture3D(&description, Some(&data), Some(texture)) })?;
         made(|view| unsafe { self.device.CreateShaderResourceView(&texture, None, Some(view)) })
     }
@@ -215,7 +232,7 @@ impl Gpu {
         description.MiscFlags = 0;
         description.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
         let copy = made(|copy| unsafe { self.device.CreateTexture2D(&description, None, Some(copy)) })?;
-        let row = surface.width as usize * bytes_per_pixel(surface.format);
+        let row = surface.width as usize * Block::of(surface.format).bytes;
         let mut pixels = Vec::with_capacity(row * surface.height as usize);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
@@ -228,25 +245,6 @@ impl Gpu {
             self.context.Unmap(&copy, 0);
         }
         Ok(pixels)
-    }
-}
-
-impl Pixels<'_> {
-    fn description(&self) -> D3D11_SUBRESOURCE_DATA {
-        D3D11_SUBRESOURCE_DATA {
-            pSysMem: self.data.as_ptr().cast(),
-            SysMemPitch: self.pitch as u32,
-            SysMemSlicePitch: self.slice as u32,
-        }
-    }
-}
-
-fn bytes_per_pixel(format: DXGI_FORMAT) -> usize {
-    match format {
-        DXGI_FORMAT_R8_UNORM => 1,
-        DXGI_FORMAT_R8G8_UNORM => 2,
-        DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
-        _ => 4,
     }
 }
 

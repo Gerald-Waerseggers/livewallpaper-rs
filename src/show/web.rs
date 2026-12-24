@@ -10,7 +10,7 @@ use super::stage::{SpotKind, Stage};
 use crate::Result;
 use crate::audio::Listener;
 use crate::builtin::Builtin;
-use crate::gpu::{Gpu, Surface};
+use crate::gpu::{Gpu, Pixels, Surface};
 use crate::media::{self, Cover, News, Song, Timeline};
 use crate::picture::Picture;
 use crate::scene::files::parse_json;
@@ -421,7 +421,7 @@ impl super::Player for Player {
         let gpu = Gpu::new().map_err(|error| format!("the graphics card cannot be used: {error}"))?;
         let surface = gpu.surface(width, height, FORMAT, false);
         let surface = surface.map_err(|error| format!("there is no memory for the picture: {error}"))?;
-        unsafe { gpu.context.UpdateSubresource(&surface.texture, 0, None, pixels.as_ptr().cast(), width * 4, 0) };
+        gpu.write(&surface, &Pixels { data: &pixels, pitch: width as usize * 4, slice: 0 }).map_err(failed)?;
         Ok((gpu, surface))
     }
 

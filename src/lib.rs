@@ -25,6 +25,7 @@ pub mod settings;
 pub mod show;
 pub mod sound;
 pub mod state;
+pub mod upload;
 pub mod video;
 
 use std::fs::File;

@@ -96,10 +96,9 @@ impl Texture {
     pub fn from_picture(gpu: &Gpu, name: &str, Picture { width, height, pixels }: &Picture) -> Result<Self> {
         let surface = gpu.surface(*width, *height, DXGI_FORMAT_R8G8B8A8_UNORM, true);
         let surface = surface.map_err(|error| format!("{name} does not fit on the graphics card: {error}"))?;
-        unsafe {
-            gpu.context.UpdateSubresource(&surface.texture, 0, None, pixels.as_ptr().cast(), width * 4, 0);
-            gpu.context.GenerateMips(&surface.view);
-        }
+        let pixels = Pixels { data: pixels, pitch: *width as usize * 4, slice: 0 };
+        gpu.write(&surface, &pixels).map_err(|error| format!("{name} cannot be brought there: {error}"))?;
+        unsafe { gpu.context.GenerateMips(&surface.view) };
         Ok(Self::from_surface(name, &surface))
     }
 
@@ -327,12 +326,13 @@ pub fn with_textures<T>(
         // The threads end when the queue is gone, which happens at the end of this block.
         build(&Textures { files, known, missing: RefCell::default(), queue, problems: &problems })
     });
+    gpu.tidy();
     (result, problems.into_inner().unwrap_or_default())
 }
 
 struct Shared<'a>(&'a Gpu);
 
-// The threads only make textures, and Direct3D allows that from everywhere.
+// The threads only make textures and fill them, and Direct3D allows that from everywhere.
 unsafe impl Sync for Shared<'_> {}
 
 fn unpack(gpu: &Shared, files: &Files, jobs: &Mutex<Receiver<Arc<Texture>>>, problems: &Mutex<Vec<String>>) {
