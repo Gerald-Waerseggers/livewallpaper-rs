@@ -47,22 +47,23 @@ impl Matrix {
         matrix
     }
 
-    /// Shows what is between the edges, without making distant things smaller. The camera looks along -z.
+    /// Shows what is between the edges, without making distant things smaller. The camera looks along -z. The depth is 1
+    /// for the closest places and 0 for the ones farthest away, because small numbers can be told apart better.
     pub fn orthographic(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Self {
-        let (width, height, depth) = (right - left, top - bottom, near - far);
+        let (width, height, depth) = (right - left, top - bottom, far - near);
         Self([
             [2.0 / width, 0.0, 0.0, 0.0],
             [0.0, 2.0 / height, 0.0, 0.0],
             [0.0, 0.0, 1.0 / depth, 0.0],
-            [-(left + right) / width, -(top + bottom) / height, near / depth, 1.0],
+            [-(left + right) / width, -(top + bottom) / height, far / depth, 1.0],
         ])
     }
 
-    /// `angle` is the height of the view in radians. The camera looks along -z.
+    /// `angle` is the height of the view in radians. The camera looks along -z. The depth is as in a flat view.
     pub fn perspective(angle: f32, aspect: f32, near: f32, far: f32) -> Self {
         let y = 1.0 / (angle / 2.0).tan();
-        let depth = far / (near - far);
-        Self([[y / aspect, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, depth, -1.0], [0.0, 0.0, near * depth, 0.0]])
+        let depth = near / (far - near);
+        Self([[y / aspect, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, depth, -1.0], [0.0, 0.0, far * depth, 0.0]])
     }
 
     pub fn look_at(eye: [f32; 3], center: [f32; 3], up: [f32; 3]) -> Self {
@@ -249,11 +250,11 @@ mod tests {
     #[test]
     fn projects() {
         let flat = Matrix::orthographic(0.0, 1920.0, 0.0, 1080.0, -10.0, 10.0);
-        close(flat.project([1920.0, 0.0, 10.0]), [1.0, -1.0, 0.0]);
-        close(flat.project([960.0, 540.0, -10.0]), [0.0, 0.0, 1.0]);
+        close(flat.project([1920.0, 0.0, 10.0]), [1.0, -1.0, 1.0]);
+        close(flat.project([960.0, 540.0, -10.0]), [0.0, 0.0, 0.0]);
         let deep = Matrix::perspective(FRAC_PI_2, 2.0, 1.0, 10.0);
-        close(deep.project([0.0, 1.0, -1.0]), [0.0, 1.0, 0.0]);
-        close(deep.project([20.0, 0.0, -10.0]), [1.0, 0.0, 1.0]);
+        close(deep.project([0.0, 1.0, -1.0]), [0.0, 1.0, 1.0]);
+        close(deep.project([20.0, 0.0, -10.0]), [1.0, 0.0, 0.0]);
         let view = Matrix::look_at([5.0, 0.0, 0.0], [0.0; 3], [0.0, 1.0, 0.0]);
         close(view.project([0.0, 2.0, 0.0]), [0.0, 2.0, -5.0]);
     }

@@ -4,6 +4,7 @@ pub mod animation;
 pub mod files;
 pub mod material;
 pub mod math;
+pub mod mdl;
 pub mod media;
 pub mod object;
 pub mod particles;

@@ -30,7 +30,10 @@ pub struct World {
     /// How many lights of each kind cast light and shadows.
     pub lights: Json,
     pub refresh_with_pictures: bool,
+    /// Whether things that let something through are drawn after everything else, from the back to the front.
     pub transparent_sorting: bool,
+    /// Whether objects are drawn by the numbers that they have for that.
+    pub custom_order: bool,
     /// Whether there are scripts, which may ask for values that nothing else needs.
     pub scripted: bool,
     /// The current values of materials, as far as something can change them or ask for them.
@@ -166,6 +169,7 @@ impl World {
             lights: general["lightconfig"].clone(),
             refresh_with_pictures: general["spritesheetrefreshsync"].as_bool().unwrap_or_default(),
             transparent_sorting: general["transparentsorting"].as_bool().unwrap_or_default(),
+            custom_order: general["customsortorder"].as_bool().unwrap_or_default(),
             ..Self::default()
         };
         if uses("getInitialLayerConfig") || uses("duplicateLayer") {

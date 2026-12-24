@@ -104,7 +104,7 @@ fn find(
         let (model, projection) = view(world, layer);
         // Everything on a line belongs to one point of the screen, so take the place where it meets the layer.
         let back = (model * projection).inverse();
-        let [near, far] = [0.0, 1.0].map(|depth| back.project([x * 2.0 - 1.0, 1.0 - y * 2.0, depth]));
+        let [near, far] = [1.0, 0.0].map(|depth| back.project([x * 2.0 - 1.0, 1.0 - y * 2.0, depth]));
         let step = far[2] - near[2];
         if step == 0.0 {
             continue;

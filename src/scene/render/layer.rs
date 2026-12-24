@@ -8,7 +8,7 @@ use super::canvas::Canvas;
 use super::chain::{Chain, Current, Given, Input, LayerPass, Loader, News, Owner, Placement, Scope, Step, Target};
 use super::choices::Choices;
 use super::engine::Drawn;
-use super::pass::Mesh;
+use super::pass::{Manner, Mesh};
 use super::pool::Lent;
 use super::texture::Texture;
 use crate::Result;
@@ -87,7 +87,7 @@ pub struct Layer {
     /// The number of the mode with which the layer changes the colors behind it.
     pub blend_mode: i32,
     /// How the layer is put on top of the scene.
-    blending: Blending,
+    manner: Manner,
     /// The size of the picture in pixels, and the one that shaders are told.
     size: [u32; 2],
     nominal: [f32; 2],
@@ -103,6 +103,10 @@ pub struct Layer {
     written: Option<Box<Written>>,
     /// What the user or the music chooses for the first picture.
     choice: Option<UserTexture>,
+    /// Whether the layer only shows what is behind it, so that there is nothing to do without effects.
+    is_window: bool,
+    /// Whether fog can hide the layer, which the last pass has to do.
+    foggy: bool,
     /// Whether something about the first picture changed that no value of a pass tells.
     fresh: bool,
     plan: Plan,
@@ -122,7 +126,7 @@ struct Start {
     parts: Vec<Part>,
     kind: Base,
     is_copy: bool,
-    blending: Blending,
+    manner: Manner,
     size: [u32; 2],
     nominal: [f32; 2],
     follows: bool,
@@ -131,6 +135,8 @@ struct Start {
     sprite: Option<(Arc<Texture>, usize)>,
     written: Option<Box<Written>>,
     choice: Option<UserTexture>,
+    is_window: bool,
+    foggy: bool,
 }
 
 impl Layer {
@@ -157,7 +163,7 @@ impl Layer {
             needs: Vec::new(),
             finish: None,
             blend_mode: 0,
-            blending: start.blending,
+            manner: start.manner,
             size: start.size,
             nominal: start.nominal,
             follows: start.follows,
@@ -167,6 +173,8 @@ impl Layer {
             sprite: start.sprite,
             written: start.written,
             choice: start.choice,
+            is_window: start.is_window,
+            foggy: start.foggy,
             fresh: true,
             plan: Plan::default(),
             steady: 0,
@@ -242,7 +250,9 @@ impl Layer {
             Some(picture) => (picture, picture),
             None if kind == Base::Screen => (rectangle, rectangle),
             None => {
-                let [across, down] = stretch(&world.objects[object].matrix);
+                // In a scene with depth, the distance would matter as well, which can change all the time.
+                let [across, down] =
+                    if world.size.is_some() { stretch(&world.objects[object].matrix) } else { [1.0; 2] };
                 let pixels = |side: f32, stretch: f32| side * (stretch * loader.scale).clamp(0.25, 4.0);
                 let width = pixels(rectangle[0], across).min(loader.screen[0] * 2.0);
                 (rectangle, [width, pixels(rectangle[1], down).min(loader.screen[1] * 2.0)])
@@ -258,18 +268,28 @@ impl Layer {
         if direct && material.blending.preparation() != 0 {
             combos.push(("NATIVEBLENDPREP", material.blending.preparation()));
         }
+        let is_generic = material.shader.starts_with("genericimage");
+        let has = |name: &str| is_generic && material.combos.get(name).is_some_and(|&on| on != 0);
+        if !direct && (has("LIGHTING") || has("REFLECTION")) {
+            // The light falls on the layer in the scene, although it is drawn to a picture of its own.
+            combos.push(("PRELIGHTING", 1));
+        }
+        let program = loader.library.program(loader.files, &material.shader)?;
+        let foggy = kind == Base::Own
+            && !loader.switches.foggy.is_empty()
+            && program.choose(&material.combos, |_| false).get("FOG").is_some_and(|&on| on != 0);
+        if direct && foggy {
+            combos.push(("FOG_COMPUTED", 1));
+        }
         let base = loader.pass(world, &material, &owner, &[], &combos)?;
-        let lit = |name: &str| {
-            base.pass.pipeline.name.starts_with("genericimage") && material.combos.get(name).is_some_and(|&on| on != 0)
-        };
         let is_copy = kind == Base::Own
             && choice.is_none()
             && texture.as_ref().is_some_and(|texture| {
                 let [width, height, across, down] = texture.resolution;
                 !animated && (width, height) == (across, down)
             })
-            && material.shader.starts_with("genericimage")
-            && !["LIGHTING", "REFLECTION", "MULTI"].into_iter().any(lit)
+            && is_generic
+            && !["LIGHTING", "REFLECTION", "MULTI"].into_iter().any(has)
             && material.constants.is_empty();
         let end = match &texture {
             Some(texture) if !animated => {
@@ -287,7 +307,10 @@ impl Layer {
             parts: vec![Part { pass: base, mesh: Some(mesh) }],
             kind,
             is_copy,
-            blending: if kind == Base::Screen { Blending::Normal } else { material.blending },
+            manner: Manner {
+                blending: if kind == Base::Screen { Blending::Normal } else { material.blending },
+                ..Manner::of(&material)
+            },
             size,
             nominal,
             follows: picture.is_none(),
@@ -296,6 +319,8 @@ impl Layer {
             sprite: texture.filter(|_| animated).map(|texture| (texture, 0)),
             written: None,
             choice,
+            is_window: model.passthrough,
+            foggy,
         })
     }
 
@@ -324,7 +349,7 @@ impl Layer {
             parts,
             kind: Base::Own,
             is_copy: false,
-            blending: Blending::Translucent,
+            manner: Manner { blending: Blending::Translucent, depth_test: !depth.is_empty(), depth_write: false },
             size: [1; 2],
             nominal: [1.0; 2],
             follows: true,
@@ -333,10 +358,12 @@ impl Layer {
             sprite: None,
             written: Some(Box::new(written)),
             choice: None,
+            is_window: false,
+            foggy: false,
         })
     }
 
-    /// Writes a text again if anything about it changed. `scale` is the number of pixels for one unit of the scene.
+    /// Writes a text again if anything about it changed. `scale` is the number of pixels for one unit of the text.
     /// Says whether that worked without loading the layer again.
     pub fn write(
         &mut self,
@@ -347,11 +374,10 @@ impl Layer {
         scale: f32,
         problems: &mut Vec<String>,
     ) -> bool {
-        let stretch = stretch(&object.matrix);
         let name = &object.name;
         let (Kind::Text(text), Some(written)) = (&mut object.kind, &mut self.written) else { return true };
         let same = written.writing == text.writing;
-        let wanted = (stretch[0].max(stretch[1]) * scale).clamp(0.05, 8.0);
+        let wanted = scale.clamp(0.05, 8.0);
         // Letters that grow a little do not have to be drawn again for that.
         if same && wanted <= written.scale * 1.05 && wanted >= written.scale * 0.4 {
             return true;
@@ -435,17 +461,21 @@ impl Layer {
     pub fn set_blend_mode(&mut self, loader: &Loader, world: &mut World, object: usize, mode: i32) -> Result<()> {
         self.blend_mode = mode;
         self.finish = None;
-        let prepared = self.blending.preparation() >= 2 && !self.effects.is_empty();
+        let prepared = self.manner.blending.preparation() >= 2 && !self.effects.is_empty();
         let ends = self.effects.iter().flatten().all(|chain| chain.ending.is_some());
-        if mode == 0 && !self.wanted && !prepared && ends {
+        let foggy = self.foggy && !self.effects.is_empty();
+        if mode == 0 && !self.wanted && !prepared && !foggy && ends {
             return Ok(());
         }
         let material = Material::load(loader.files, "materials/util/effectpassthrough_4.json")?;
         let place = PassPlace { effect: Some(usize::MAX), pass: 0 };
         let owner = Owner { object, id: self.id, place, buffers: &[] };
-        let preparation = self.blending.preparation();
-        let combos: &[_] = if mode != 0 { &[("BLENDMODE", mode)] } else { &[("NATIVEBLENDPREP", preparation)] };
-        self.finish = Some(loader.pass(world, &material, &owner, &[], combos)?);
+        let preparation = self.manner.blending.preparation();
+        let mut combos = vec![if mode != 0 { ("BLENDMODE", mode) } else { ("NATIVEBLENDPREP", preparation) }];
+        if self.foggy {
+            combos.push(("FOG_COMPUTED", 1));
+        }
+        self.finish = Some(loader.pass(world, &material, &owner, &[], &combos)?);
         Ok(())
     }
 
@@ -466,6 +496,16 @@ impl Layer {
             }
         }
         self.needs = needs;
+    }
+
+    /// Whether the layer lets through what is behind it.
+    pub fn is_sheer(&self) -> bool {
+        self.manner.blending.is_sheer()
+    }
+
+    /// All layers whose pictures this one can need.
+    pub fn all_needs(&self) -> impl Iterator<Item = i64> {
+        self.needs.iter().map(|&(_, id)| id)
     }
 
     /// The layers whose pictures this one needs at the moment.
@@ -528,7 +568,7 @@ impl Layer {
     /// Whether there is nothing to draw because the layer has no size, or only shows what is there already.
     fn is_empty(&self) -> bool {
         self.rectangle.iter().any(|&side| side <= 0.0)
-            || (self.kind != Base::Own && self.plan.active.is_empty())
+            || (self.is_window && self.plan.active.is_empty())
             || self.parts.iter().all(|part| part.mesh.is_none())
     }
 
@@ -576,7 +616,7 @@ impl Layer {
         let transparent = look.alpha <= 0.0
             && active.is_empty()
             && self.kind == Base::Own
-            && (self.blending != Blending::Normal || self.blend_mode != 0);
+            && (self.manner.blending != Blending::Normal || self.blend_mode != 0);
         let hidden = transparent || is_outside(self.rectangle, &(placement.model * placement.view_projection));
         let plan = Plan { active, skip_base, finish, hidden };
         let mut changed = std::mem::take(&mut self.fresh);
@@ -613,8 +653,8 @@ impl Layer {
             let news = News { previous: false, behind, buffers: &[], nominal: self.nominal };
             for (number, part) in self.parts.iter_mut().enumerate().filter(|(_, part)| part.mesh.is_some()) {
                 // The parts of a text lie on top of each other, also in a picture that starts empty.
-                part.pass.pass.blending = match (direct, number) {
-                    (true, _) => self.blending,
+                part.pass.pass.manner.blending = match (direct, number) {
+                    (true, _) => self.manner.blending,
                     (false, BACKGROUND) => Blending::Normal,
                     (false, _) => Blending::Translucent,
                 };
@@ -633,7 +673,7 @@ impl Layer {
             self.steady = 1;
         }
 
-        let scene = (placement, self.blending);
+        let scene = (placement, self.manner);
         for (number, &index) in self.plan.active.iter().enumerate() {
             let last = number + 1 == self.plan.active.len() && !self.plan.finish;
             let target = Target {
@@ -658,7 +698,10 @@ impl Layer {
             (drawn.model, drawn.view_projection) = (placement.model, placement.view_projection);
             (drawn.color, drawn.brightness) = ([1.0; 4], 1.0);
             // Such a mode reads the color behind the layer itself, and gives the final one.
-            finish.pass.blending = if self.blend_mode != 0 { Blending::Normal } else { self.blending };
+            finish.pass.manner = self.manner;
+            if self.blend_mode != 0 {
+                finish.pass.manner.blending = Blending::Normal;
+            }
             let news = News { previous: changed, behind, buffers: &[], nominal: self.nominal };
             changed |= finish.prepare(scope, &mut drawn, &news);
         }
@@ -716,7 +759,7 @@ impl Layer {
                 mesh: &self.mesh,
                 fit: self.fit,
                 // How it is drawn there has been decided before.
-                scene: last.then_some((Placement { model: self.fit, view_projection: self.fit }, self.blending)),
+                scene: last.then_some((Placement { model: self.fit, view_projection: self.fit }, self.manner)),
             };
             if let Some(chain) = &mut self.effects[self.plan.active[number]] {
                 chain.draw(scope, canvas, &target, &mut current)?;

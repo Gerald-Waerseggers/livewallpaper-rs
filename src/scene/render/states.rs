@@ -10,7 +10,8 @@ use windows::core::Result;
 pub struct States {
     blending: RefCell<HashMap<(Blending, bool), ID3D11BlendState>>,
     culling: [ID3D11RasterizerState; 2],
-    depth: [ID3D11DepthStencilState; 4],
+    /// For what ignores the depth, for what only looks at it, and for what leaves its own.
+    depth: [ID3D11DepthStencilState; 3],
     samplers: [ID3D11SamplerState; 4],
     comparison: ID3D11SamplerState,
 }
@@ -24,7 +25,7 @@ impl States {
                 FillMode: D3D11_FILL_SOLID,
                 CullMode: mode,
                 FrontCounterClockwise: true.into(),
-                DepthClipEnable: false.into(),
+                DepthClipEnable: true.into(),
                 ScissorEnable: false.into(),
                 ..Default::default()
             };
@@ -32,9 +33,10 @@ impl States {
         };
         let depth = |test: bool, write: bool| {
             let description = D3D11_DEPTH_STENCIL_DESC {
-                DepthEnable: (test || write).into(),
+                DepthEnable: test.into(),
                 DepthWriteMask: if write { D3D11_DEPTH_WRITE_MASK_ALL } else { D3D11_DEPTH_WRITE_MASK_ZERO },
-                DepthFunc: if test { D3D11_COMPARISON_LESS_EQUAL } else { D3D11_COMPARISON_ALWAYS },
+                // Closer things have more depth.
+                DepthFunc: D3D11_COMPARISON_GREATER,
                 ..Default::default()
             };
             made(|state| unsafe { device.CreateDepthStencilState(&description, Some(state)) })
@@ -56,7 +58,7 @@ impl States {
         Ok(Self {
             blending: RefCell::default(),
             culling: [culling(D3D11_CULL_NONE)?, culling(D3D11_CULL_BACK)?],
-            depth: [depth(false, false)?, depth(true, false)?, depth(false, true)?, depth(true, true)?],
+            depth: [depth(false, false)?, depth(true, false)?, depth(true, true)?],
             samplers: [
                 plain(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_WRAP)?,
                 plain(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP)?,
@@ -66,7 +68,7 @@ impl States {
             comparison: sampler(
                 D3D11_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR,
                 D3D11_TEXTURE_ADDRESS_CLAMP,
-                D3D11_COMPARISON_LESS_EQUAL,
+                D3D11_COMPARISON_GREATER_EQUAL,
             )?,
         })
     }
@@ -86,8 +88,9 @@ impl States {
         &self.culling[usize::from(cull)]
     }
 
+    /// What does not look at the depth does not leave its own either.
     pub fn depth(&self, test: bool, write: bool) -> &ID3D11DepthStencilState {
-        &self.depth[usize::from(test) + 2 * usize::from(write)]
+        &self.depth[usize::from(test) + usize::from(test && write)]
     }
 
     pub fn sampler(&self, unfiltered: bool, clamped: bool) -> &ID3D11SamplerState {

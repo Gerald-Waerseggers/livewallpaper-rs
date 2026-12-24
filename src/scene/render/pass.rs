@@ -6,7 +6,7 @@ use super::states::States;
 use super::texture::Texture;
 use crate::Result;
 use crate::gpu::{Gpu, Surface};
-use crate::scene::material::Blending;
+use crate::scene::material::{Blending, Material};
 use crate::scene::shader::translate::Stage;
 use crate::scene::value::Value;
 use std::rc::Rc;
@@ -18,13 +18,28 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 pub struct Pass {
     pub pipeline: Rc<Pipeline>,
-    pub blending: Blending,
+    pub manner: Manner,
     pub cull: bool,
-    pub depth_test: bool,
-    pub depth_write: bool,
     pub color_write: bool,
     /// One for each stage of the pipeline.
     values: Vec<Values>,
+}
+
+/// How colors get into a picture that already shows something.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Manner {
+    pub blending: Blending,
+    /// Whether what is closer stays.
+    pub depth_test: bool,
+    /// Whether things that are drawn later can be behind this.
+    pub depth_write: bool,
+}
+
+impl Manner {
+    pub fn of(material: &Material) -> Self {
+        let Material { blending, depth_test, depth_write, .. } = *material;
+        Self { blending, depth_test, depth_write }
+    }
 }
 
 /// The constants of one stage.
@@ -173,10 +188,8 @@ impl Pass {
         let mut pass = Self {
             values: values.collect(),
             pipeline: pipeline.clone(),
-            blending: Blending::Normal,
+            manner: Manner::default(),
             cull: false,
-            depth_test: false,
-            depth_write: false,
             color_write: true,
         };
         for parameter in &pipeline.parameters {
@@ -302,7 +315,8 @@ impl Pass {
                 }
             }
         }
-        let blending = states.blending(gpu, self.blending, self.color_write).map_err(failed)?;
+        let Manner { blending, depth_test, depth_write } = self.manner;
+        let state = states.blending(gpu, blending, self.color_write).map_err(failed)?;
         let vertices = [Some(mesh.vertices.clone()), Some(painter.zeros.clone())];
         unsafe {
             context.IASetInputLayout(&layout);
@@ -317,8 +331,9 @@ impl Pass {
             context.VSSetShader(&self.pipeline.vertex, None);
             context.GSSetShader(self.pipeline.geometry.as_ref(), None);
             context.PSSetShader(&self.pipeline.pixel, None);
-            context.OMSetBlendState(&blending, None, u32::MAX);
-            context.OMSetDepthStencilState(states.depth(self.depth_test, self.depth_write), 0);
+            context.OMSetBlendState(&state, None, u32::MAX);
+            // What is behind something see-through still has to show.
+            context.OMSetDepthStencilState(states.depth(depth_test, depth_write && !blending.is_sheer()), 0);
             context.RSSetState(states.culling(self.cull));
             match &mesh.indices {
                 Some((indices, format)) => {

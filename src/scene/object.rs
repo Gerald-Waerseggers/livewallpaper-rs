@@ -262,6 +262,8 @@ pub struct Object {
     pub solid: bool,
     /// Whether the mouse does not reach what is behind the object.
     pub stops_clicks: bool,
+    /// The place in the order of drawing, in scenes that have an order of their own.
+    pub sort_order: i32,
     pub kind: Kind,
     /// What plays in the object, as far as that is known already.
     pub playback: Option<Box<Playback>>,
@@ -303,6 +305,7 @@ impl Default for Object {
             parallax_depth: [1.0; 2],
             solid: true,
             stops_clicks: false,
+            sort_order: 0,
             kind: Kind::Group,
             playback: None,
             players: Vec::new(),
@@ -322,6 +325,7 @@ properties!(Object {
     "parallaxDepth" => parallax_depth,
     "solid" => solid,
     "disablepropagation" => stops_clicks,
+    "sortorder" => sort_order,
     "attachment" => attachment,
 });
 

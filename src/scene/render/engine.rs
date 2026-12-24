@@ -1,5 +1,6 @@
 //! The values that Wallpaper Engine gives to shaders by their name, such as the time or where something is.
 
+use super::lights::{Lamp, Lights};
 use crate::audio::Spectrum;
 use crate::scene::math::Matrix;
 use crate::scene::shader::compile::Constant;
@@ -52,9 +53,15 @@ pub enum Engine {
     RenderVar(usize),
     AmbientColor,
     SkylightColor,
-    LightPositions,
-    LightColors,
-    LightColorsPremultiplied,
+    /// The first four points, for the simple lighting of older shaders.
+    PointPositions,
+    PointColors,
+    PointColorsPremultiplied,
+    /// One of the values of all lights that have a place, in the order that [`Lamp`] has them.
+    Lamps(usize),
+    /// The color of all lights that are far away, or the way to them.
+    Suns(usize),
+    LightCounts,
     HdrParams,
     DepthLinearize,
     NearFade,
@@ -65,7 +72,7 @@ pub enum Engine {
     Extra(ExtraValue),
 }
 
-/// Values for lights, shadows and fog.
+/// Values for fog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtraValue {
     FogDistanceColor,
@@ -133,9 +140,16 @@ impl Engine {
             "Brightness" => Self::Brightness,
             "LightAmbientColor" => Self::AmbientColor,
             "LightSkylightColor" => Self::SkylightColor,
-            "LightsPosition" => Self::LightPositions,
-            "LightsColorRadius" => Self::LightColors,
-            "LightsColorPremultiplied" => Self::LightColorsPremultiplied,
+            "LightsPosition" => Self::PointPositions,
+            "LightsColorRadius" => Self::PointColors,
+            "LightsColorPremultiplied" => Self::PointColorsPremultiplied,
+            "LCluster_Origin" => Self::Lamps(0),
+            "LCluster_Color" => Self::Lamps(1),
+            "LCluster_Direction" => Self::Lamps(2),
+            "LCluster_Extra" => Self::Lamps(3),
+            "LCluster_Counts" => Self::LightCounts,
+            "LDirectional_Color" => Self::Suns(0),
+            "LDirectional_Direction" => Self::Suns(1),
             "HDRParams" => Self::HdrParams,
             "DepthLinearizeParams" => Self::DepthLinearize,
             "ParticleNearFadePlane" => Self::NearFade,
@@ -180,14 +194,6 @@ impl Engine {
     }
 }
 
-/// A point light, for the simple lighting of older shaders.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PointLight {
-    pub position: [f32; 3],
-    pub color: [f32; 3],
-    pub radius: f32,
-}
-
 /// What is the same for everything in one frame.
 #[derive(Clone, Debug)]
 pub struct Frame {
@@ -211,7 +217,7 @@ pub struct Frame {
     pub eye: [f32; 3],
     pub ambient: [f32; 3],
     pub skylight: [f32; 3],
-    pub lights: [PointLight; 4],
+    pub lights: Lights,
     pub near: f32,
     pub far: f32,
     /// The brightness of white and the largest brightness, for screens with a high dynamic range.
@@ -239,7 +245,7 @@ impl Default for Frame {
             eye: [0.0; 3],
             ambient: [0.3; 3],
             skylight: [0.3; 3],
-            lights: [PointLight::default(); 4],
+            lights: Lights::default(),
             near: 0.01,
             far: 10000.0,
             hdr: [1.0; 2],
@@ -304,7 +310,8 @@ impl Drawn<'_> {
     /// Writes one value to where the shader expects it.
     pub fn write(&self, engine: Engine, frame: &Frame, constant: &Constant, buffer: &mut [u8]) {
         let mut put = |values: &[f32]| write_floats(constant, values, buffer);
-        let light = |light: &PointLight| [light.color[0], light.color[1], light.color[2], light.radius];
+        // Without a light, nothing shines in its place.
+        let point = |index: usize| frame.lights.points.get(index).copied().unwrap_or_default();
         match engine {
             Engine::Time => put(&[frame.time]),
             Engine::Daytime => put(&[frame.daytime]),
@@ -315,7 +322,7 @@ impl Drawn<'_> {
             Engine::ParallaxPosition => put(&frame.parallax),
             Engine::Audio { bands, right } => {
                 frame.wants_music.set(true);
-                write_array(constant, frame.spectrum.side(bands, right), 1, buffer);
+                write_array(constant, frame.spectrum.side(bands, right).iter().map(|&band| [band]), buffer);
             }
             Engine::Model => write_matrix(constant, &self.model, buffer),
             Engine::ModelInverse => write_matrix(constant, &self.model.inverse(), buffer),
@@ -364,25 +371,36 @@ impl Drawn<'_> {
             Engine::RenderVar(index) => put(&self.render_vars[index]),
             Engine::AmbientColor => put(&frame.ambient),
             Engine::SkylightColor => put(&frame.skylight),
-            Engine::LightPositions => {
-                let positions: Vec<f32> = frame.lights.iter().flat_map(|light| light.position).collect();
-                write_array(constant, &positions, 3, buffer);
+            Engine::PointPositions => write_array(constant, [0, 1, 2, 3].map(point).map(|lamp| lamp.origin), buffer),
+            Engine::PointColors => {
+                let color = |Lamp { color, origin, .. }: Lamp| [color[0], color[1], color[2], origin[3]];
+                write_array(constant, [0, 1, 2, 3].map(point).map(color), buffer);
             }
-            Engine::LightColors => {
-                let colors: Vec<f32> = frame.lights.iter().flat_map(light).collect();
-                write_array(constant, &colors, 4, buffer);
+            Engine::PointColorsPremultiplied => {
+                let strong = |Lamp { color, origin, .. }: Lamp| color.map(|part| part * origin[3] * origin[3]);
+                let ([first, second, third], last) = ([0, 1, 2].map(point).map(strong), strong(point(3)));
+                // The last color is spread over what is left of the other three.
+                let colors = [(first, last[0]), (second, last[1]), (third, last[2])];
+                write_array(constant, colors.map(|([red, green, blue, _], rest)| [red, green, blue, rest]), buffer);
             }
-            Engine::LightColorsPremultiplied => {
-                let colors = frame.lights.iter().flat_map(|light| {
-                    let strength = light.radius * light.radius;
-                    [light.color[0] * strength, light.color[1] * strength, light.color[2] * strength, 0.0]
-                });
-                write_array(constant, &colors.collect::<Vec<f32>>(), 4, buffer);
+            Engine::Lamps(field) => {
+                let field = |lamp: &Lamp| [lamp.origin, lamp.color, lamp.direction, lamp.extra][field];
+                write_array(constant, frame.lights.lamps.iter().map(field), buffer);
+            }
+            Engine::Suns(field) => {
+                let suns = frame.lights.suns.iter().map(|sun| [sun.color, sun.direction][field]);
+                write_array(constant, suns, buffer);
+            }
+            Engine::LightCounts => {
+                let Lights { lamps, spots, suns, .. } = &frame.lights;
+                put(&[*spots as f32, (lamps.len() - spots) as f32, suns.len() as f32, 0.0]);
             }
             Engine::HdrParams => put(&frame.hdr),
             Engine::DepthLinearize => {
                 let (near, far) = (frame.near, frame.far);
-                put(&[near * far, near - far, far, near]);
+                // In a flat scene, the distance does not change what the projection does to a place.
+                let flat = frame.projection.0[2][3] == 0.0;
+                put(&if flat { [0.0, 1.0, near - far, far] } else { [far - near, near, 0.0, near * far] });
             }
             // Particles fade away within one unit from the camera. Flat scenes have the same distance everywhere.
             Engine::NearFade => put(&[0.0, 0.0, 0.0, 1.0]),
@@ -392,7 +410,7 @@ impl Drawn<'_> {
                     write_matrix(&place, bone, buffer);
                 }
             }
-            Engine::BonesAlpha => write_array(constant, self.bones_alpha, 1, buffer),
+            Engine::BonesAlpha => write_array(constant, self.bones_alpha.iter().map(|&alpha| [alpha]), buffer),
             Engine::BlendMap => {}
             Engine::Extra(extra) => put(match extra {
                 ExtraValue::FogDistanceColor => &frame.fog_distance[0],
@@ -426,9 +444,9 @@ fn put_number(constant: &Constant, at: usize, value: f32, buffer: &mut [u8]) {
 }
 
 /// Each element of an array starts a new group of four numbers.
-fn write_array(constant: &Constant, values: &[f32], width: usize, buffer: &mut [u8]) {
-    for (index, element) in values.chunks(width).take(constant.elements).enumerate() {
-        for (part, &value) in element.iter().enumerate() {
+fn write_array<const N: usize>(constant: &Constant, elements: impl IntoIterator<Item = [f32; N]>, buffer: &mut [u8]) {
+    for (index, element) in elements.into_iter().take(constant.elements).enumerate() {
+        for (part, &value) in element.iter().take(constant.columns.max(1)).enumerate() {
             put_number(constant, constant.offset + index * 16 + part * 4, value, buffer);
         }
     }
@@ -471,7 +489,7 @@ mod tests {
         write_matrix(&constant(4, 4, 0), &Matrix::moved([5.0, 6.0, 7.0]), &mut buffer);
         assert_eq!(floats(&buffer)[..8], [1.0, 0.0, 0.0, 5.0, 0.0, 1.0, 0.0, 6.0]);
         let mut buffer = [0; 64];
-        write_array(&constant(1, 1, 3), &[1.0, 2.0, 3.0, 4.0], 1, &mut buffer);
+        write_array(&constant(1, 1, 3), [[1.0], [2.0], [3.0], [4.0]], &mut buffer);
         assert_eq!(floats(&buffer), [1.0, 0., 0., 0., 2.0, 0., 0., 0., 3.0, 0., 0., 0., 0., 0., 0., 0.]);
     }
 

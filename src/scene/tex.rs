@@ -74,8 +74,9 @@ impl Format {
 pub struct Flags(u32);
 
 impl Flags {
-    pub fn bits(self) -> u32 {
-        self.0
+    /// Which of the four colors are masks for a material, as bits.
+    pub fn masks(self) -> u32 {
+        self.0 >> 20 & 15
     }
 
     /// Show the pixels as squares instead of blending between them.

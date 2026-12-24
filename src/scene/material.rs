@@ -51,6 +51,11 @@ impl Blending {
         }
     }
 
+    /// Whether something with this mode lets through what is behind it.
+    pub fn is_sheer(self) -> bool {
+        !matches!(self, Self::Normal | Self::AlphaToCoverage)
+    }
+
     /// The value of the switch `NATIVEBLENDPREP`, with which some shaders get their color ready for the mode.
     pub fn preparation(self) -> i32 {
         match self {
@@ -108,14 +113,14 @@ impl Material {
     }
 
     fn read(json: &Json) -> Self {
-        let enabled = |name: &str| json[name].as_str().is_some_and(|text| text.eq_ignore_ascii_case("enabled"));
+        let disabled = |name: &str| json[name].as_str().is_some_and(|text| text.eq_ignore_ascii_case("disabled"));
         let mut material = Self {
             shader: json["shader"].as_str().unwrap_or_default().to_owned(),
             blending: Blending::new(json["blending"].as_str().unwrap_or_default()),
             cull: !json["cullmode"].as_str().is_some_and(|mode| mode.eq_ignore_ascii_case("nocull")),
-            depth_test: enabled("depthtest"),
-            depth_write: enabled("depthwrite"),
-            color_write: !json["colorwrite"].as_str().is_some_and(|text| text.eq_ignore_ascii_case("disabled")),
+            depth_test: !disabled("depthtest"),
+            depth_write: !disabled("depthwrite"),
+            color_write: !disabled("colorwrite"),
             ..Self::default()
         };
         material.change(json);

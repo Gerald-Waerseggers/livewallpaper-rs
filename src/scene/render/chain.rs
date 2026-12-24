@@ -7,13 +7,13 @@
 use super::canvas::Canvas;
 use super::choices::Choices;
 use super::engine::{Drawn, Frame};
-use super::pass::{Bound, Mesh, Painter, Pass};
+use super::pass::{Bound, Manner, Mesh, Painter, Pass};
 use super::pipeline::Library;
 use super::pool::{Lent, Pool};
 use super::texture::{Texture, Textures};
 use crate::Result;
 use crate::scene::files::Files;
-use crate::scene::material::{Blending, BufferSize, Effect, EffectPass, Material, UserTexture};
+use crate::scene::material::{BufferSize, Effect, EffectPass, Material, UserTexture};
 use crate::scene::math::Matrix;
 use crate::scene::shader::program::Combos;
 use crate::scene::value::Value;
@@ -30,8 +30,7 @@ pub struct Loader<'a> {
     pub files: &'a Files,
     pub library: &'a Library,
     pub textures: &'a Textures<'a>,
-    /// The switches that are the same for everything in the scene.
-    pub combos: &'a Combos,
+    pub switches: &'a Switches,
     /// The size of the output in pixels.
     pub screen: [f32; 2],
     /// The number of pixels for one unit of the scene.
@@ -39,6 +38,17 @@ pub struct Loader<'a> {
     pub choices: &'a RefCell<Choices>,
     /// Whether colors can be brighter than white.
     pub hdr: bool,
+}
+
+/// The switches of shaders that depend on the scene.
+#[derive(Default)]
+pub struct Switches {
+    /// For all shaders.
+    pub all: Combos,
+    /// For shaders that work out the light themselves.
+    pub lit: Combos,
+    /// For materials that fog can hide.
+    pub foggy: Combos,
 }
 
 /// What is the same for all layers in one frame.
@@ -170,8 +180,14 @@ impl Loader<'_> {
         if inputs[0].is_none() && owner.place.effect.is_some() {
             inputs[0] = Some(Input::Previous);
         }
-        let mut all = self.combos.clone();
+        let mut all = self.switches.all.clone();
         all.extend(program.choose(&material.combos, |slot| inputs.get(slot).is_some_and(Option::is_some)));
+        if program.lit {
+            all.extend(self.switches.lit.clone());
+        }
+        if all.get("FOG").is_some_and(|&on| on != 0) {
+            all.extend(self.switches.foggy.clone());
+        }
         all.extend(combos.iter().map(|&(name, value)| (name.to_owned(), value)));
         for sampler in &program.samplers {
             if let Some(slot) = inputs.get_mut(sampler.slot)
@@ -180,19 +196,18 @@ impl Loader<'_> {
             {
                 *slot = self.find(name, owner);
             }
-            if sampler.wants_format
-                && let Some(Some(Input::Texture(texture))) = inputs.get(sampler.slot)
-            {
-                all.insert(format!("TEX{}FORMAT", sampler.slot), texture.format as i32);
+            if let Some(Some(Input::Texture(texture))) = inputs.get(sampler.slot) {
+                if sampler.wants_format {
+                    all.insert(format!("TEX{}FORMAT", sampler.slot), texture.format as i32);
+                }
+                let masks = sampler.masks.iter().enumerate().filter(|(bit, _)| texture.masks >> bit & 1 != 0);
+                all.extend(masks.map(|(_, name)| (name.clone(), 1)));
             }
         }
         let pipeline = self.library.pipeline(self.files, &program, all)?;
         inputs.truncate(pipeline.slots);
         let mut pass = Pass::new(pipeline);
-        pass.blending = material.blending;
-        pass.cull = false;
-        pass.depth_test = material.depth_test;
-        pass.depth_write = material.depth_write;
+        pass.manner = Manner::of(material);
         pass.color_write = material.color_write;
         for (name, setting) in &material.constants {
             let place = Place::Constant { object: owner.object, pass: owner.place, name: name.clone() };
@@ -383,7 +398,7 @@ pub struct Target<'a> {
     /// The matrix that fits the rectangle into the picture.
     pub fit: Matrix,
     /// Where the rectangle is in the scene, for the pass that draws it there.
-    pub scene: Option<(Placement, Blending)>,
+    pub scene: Option<(Placement, Manner)>,
 }
 
 impl Chain {
@@ -522,7 +537,7 @@ impl Chain {
                         (None, Some(_)) => (Matrix::IDENTITY, Matrix::IDENTITY),
                         (None, None) => (Matrix::IDENTITY, target.fit),
                     };
-                    pass.pass.blending = scene.map_or(Blending::Normal, |(_, blending)| blending);
+                    pass.pass.manner = scene.map_or_else(Manner::default, |(_, manner)| manner);
                     let news = News { previous: changed, behind, buffers: &self.buffers, nominal: target.nominal };
                     let new = pass.prepare(scope, drawn, &news);
                     match buffer {

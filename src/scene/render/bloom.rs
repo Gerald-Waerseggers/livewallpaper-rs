@@ -7,7 +7,7 @@
 
 use super::chain::Scope;
 use super::engine::Drawn;
-use super::pass::{Bound, Pass};
+use super::pass::{Bound, Manner, Pass};
 use super::pipeline::Library;
 use super::pool::Lent;
 use crate::Result;
@@ -81,7 +81,7 @@ fn load(files: &Files, library: &Library, name: &str) -> Result<Pass> {
     let program = library.program(files, &material.shader)?;
     let combos = program.choose(&material.combos, |_| false);
     let mut pass = Pass::new(library.pipeline(files, &program, combos)?);
-    pass.blending = material.blending;
+    pass.manner = Manner::of(&material);
     Ok(pass)
 }
 
@@ -142,7 +142,7 @@ impl Bloom {
         } else {
             let mut last = load("combine")?;
             // The picture is already there, so that only the glow has to be added.
-            last.blending = Blending::Additive;
+            last.manner.blending = Blending::Additive;
             let [start, across, down] = ["downsample_quarter_bloom", "downsample_eighth_blur_v", "blur_h_bloom"];
             Kind::Simple([load(start)?, load(across)?, load(down)?, last])
         };

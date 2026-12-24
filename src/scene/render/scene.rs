@@ -1,12 +1,14 @@
 //! Plays a scene.
 
 use super::bloom::{BRIGHT, Bloom, Finish};
+use super::body::{Body, Round, Shapes};
 use super::camera::Camera;
 use super::canvas::Canvas;
-use super::chain::{Loader, Placement, Scope, Shared};
+use super::chain::{Loader, Placement, Scope, Shared, Switches};
 use super::choices::{Choices, Film};
 use super::engine::Frame;
 use super::layer::Layer;
+use super::lights::Lights;
 use super::mouse::{Mouse, Pointer};
 use super::particles::{Dust, pointer_place};
 use super::pass::Painter;
@@ -21,21 +23,21 @@ use crate::media::{self, News, Song, Timeline};
 use crate::quality::{Glow, Quality};
 use crate::scene::files::Files;
 use crate::scene::material::Model;
-use crate::scene::math::Matrix;
+use crate::scene::math::{Matrix, dot};
 use crate::scene::object::{Kind, Look, Medium};
 use crate::scene::particles::Around;
 use crate::scene::script::{Scripts, Storage};
-use crate::scene::shader::program::Combos;
 use crate::scene::sounds::Sounds;
 use crate::scene::text::Fonts;
 use crate::scene::value::Value;
-use crate::scene::world::{Request, World};
+use crate::scene::world::{Place, Request, World};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use windows::Win32::Graphics::Direct3D11::ID3D11DepthStencilView;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -65,6 +67,7 @@ enum Thing {
     Waiting,
     Layer(Box<Layer>),
     Dust(Box<Dust>),
+    Body(Box<Body>),
 }
 
 pub struct Scene {
@@ -79,8 +82,11 @@ pub struct Scene {
     scripts: Option<Scripts>,
     shortcuts: Vec<String>,
     things: Vec<Thing>,
-    combos: Combos,
+    shapes: Shapes,
+    switches: Switches,
     size: [u32; 2],
+    /// Only there when something can be in front of something else, together with its size.
+    depth: Option<(ID3D11DepthStencilView, [u32; 2])>,
     quality: Quality,
     /// Whether colors can be brighter than white.
     hdr: bool,
@@ -122,11 +128,20 @@ impl Scene {
         if world.auto_size {
             fit_to_picture(&mut world, &files);
         }
-        let mut combos = Combos::new();
-        combos.insert("SCENE_ORTHO".to_owned(), i32::from(world.size.is_some()));
+        let mut switches = Switches::default();
+        switches.all.insert("SCENE_ORTHO".to_owned(), i32::from(world.size.is_some()));
+        switches.all.insert("REVERSEDEPTH".to_owned(), 1);
         let hdr = world.general.hdr && source.quality.glow == Glow::Full;
         if hdr {
-            combos.insert("HDR".to_owned(), 1);
+            switches.all.insert("HDR".to_owned(), 1);
+        }
+        // Shaders have to be ready for fog that comes later.
+        let can_change = |name: &str| world.dynamics.iter().any(|it| it.place == Place::General(name.to_owned()));
+        if world.general.fog_distance || can_change("fogdistance") {
+            switches.foggy.insert("FOG_DIST".to_owned(), 1);
+        }
+        if world.general.fog_height || can_change("fogheight") {
+            switches.foggy.insert("FOG_HEIGHT".to_owned(), 1);
         }
         let library = Library::new(gpu, source.cache, source.project);
         let mut scripts = None;
@@ -142,10 +157,12 @@ impl Scene {
             known: Known::default(),
             fonts: None,
             things: Vec::new(),
+            shapes: Shapes::default(),
             scripts,
             shortcuts: source.shortcuts,
-            combos,
+            switches,
             size,
+            depth: None,
             quality: source.quality,
             hdr,
             bloom: None,
@@ -177,7 +194,8 @@ impl Scene {
         Ok(scene)
     }
 
-    /// Looks for the names of other layers in the effects of each layer.
+    /// Looks for the names of other layers in the effects of each layer. The materials of models have such names, too,
+    /// but they are not read until the model is shown.
     fn find_wanted(&mut self) {
         for object in &self.world.objects {
             for texture in object.effects().iter().flat_map(|effect| &effect.passes) {
@@ -243,11 +261,15 @@ impl Scene {
         }
         let screen = self.size.map(|side| side as f32);
         let (scale, hdr) = (self.scale(), self.hdr);
-        let Self { painter, library, files, known, world, things, combos, problems, wanted, pictures, .. } = self;
+        self.switches.lit = Lights::combos(&self.world);
+        let Self { painter, library, files, known, world, things, problems, wanted, pictures, .. } = self;
+        let (shapes, switches) = (&self.shapes, &self.switches);
+        // The layers whose pictures are needed by what is loaded now.
+        let mut needed = HashSet::new();
         let choices = RefCell::new(std::mem::take(&mut self.choices));
         let ((), errors) = with_textures(&painter.gpu, files, known, |textures| {
             let choices = &choices;
-            let loader = Loader { painter, files, library, textures, combos, screen, scale, choices, hdr };
+            let loader = Loader { painter, files, library, textures, switches, screen, scale, choices, hdr };
             for index in missing {
                 let object = &world.objects[index];
                 let (id, name) = (object.id, object.name.clone());
@@ -259,6 +281,7 @@ impl Scene {
                                 let shared = Shared { picture: None, nominal: layer.nominal(), changed: true };
                                 pictures.borrow_mut().insert(id, shared);
                             }
+                            needed.extend(layer.all_needs());
                             Thing::Layer(Box::new(layer))
                         }
                         Err(error) => {
@@ -273,6 +296,17 @@ impl Scene {
                         }
                         Err(error) => {
                             problems.push(format!("particles \"{name}\": {error}"));
+                            Thing::Nothing
+                        }
+                    },
+                    Kind::Model(_) => match Body::load(&loader, shapes, world, index) {
+                        Ok((body, more)) => {
+                            problems.extend(more.into_iter().map(|error| format!("model \"{name}\", {error}")));
+                            needed.extend(body.needs());
+                            Thing::Body(Box::new(body))
+                        }
+                        Err(error) => {
+                            problems.push(format!("model \"{name}\": {error}"));
                             Thing::Nothing
                         }
                     },
@@ -292,6 +326,18 @@ impl Scene {
                     Err(error) => problems.push(format!("{}: {error}", texture.name)),
                 }
             }
+        }
+        // A layer that is used by others is drawn in another way.
+        let mut again = false;
+        for id in needed {
+            let other = self.world.objects.iter().position(|object| object.id == id && !object.removed);
+            if let Some(other) = other.filter(|_| self.wanted.insert(id)) {
+                self.things[other] = Thing::Waiting;
+                again = true;
+            }
+        }
+        if again {
+            self.load_shown();
         }
     }
 
@@ -432,12 +478,19 @@ impl Scene {
         }
         self.world.arrange();
         for change in std::mem::take(&mut self.world.changes) {
-            if let Some(Thing::Layer(layer)) = self.things.get_mut(change.object) {
-                layer.set(change.pass, &change.name, &change.value);
+            match self.things.get_mut(change.object) {
+                Some(Thing::Layer(layer)) => layer.set(change.pass, &change.name, &change.value),
+                Some(Thing::Body(body)) => body.set(change.pass, &change.name, &change.value),
+                _ => {}
             }
         }
-        for thing in &mut self.things {
-            if matches!(thing, Thing::Layer(layer) if layer.is_outdated(&self.choices)) {
+        for (thing, object) in self.things.iter_mut().zip(&self.world.objects) {
+            let is_outdated = match thing {
+                Thing::Layer(layer) => layer.is_outdated(&self.choices),
+                Thing::Body(body) => body.is_outdated(object),
+                _ => false,
+            };
+            if is_outdated {
                 *thing = Thing::Waiting;
             }
         }
@@ -482,15 +535,17 @@ impl Scene {
 
     /// Writes all texts that changed. Says whether that is all, or some layers have to be loaded again for it.
     fn write_texts(&mut self) -> bool {
-        let zoom = self.world.size.map_or(1.0, |_| self.world.general.zoom.max(0.01));
-        let scale = self.scale() * zoom;
         let mut complete = true;
-        let Self { painter, fonts, files, world, things, problems, .. } = self;
-        for (thing, object) in things.iter_mut().zip(&mut world.objects) {
+        let Self { painter, fonts, files, world, things, problems, camera, frame, .. } = self;
+        for (index, thing) in things.iter_mut().enumerate() {
             let Thing::Layer(layer) = thing else { continue };
+            let object = &world.objects[index];
             if !matches!(object.kind, Kind::Text(_)) || !(object.shown || layer.wanted) {
                 continue;
             }
+            let (model, view_projection) = place(world, camera, frame, index);
+            let scale = scale_on_screen(&(model * view_projection), frame.screen);
+            let object = &mut world.objects[index];
             if fonts.is_none() {
                 match Fonts::new() {
                     Ok(new) => *fonts = Some(Rc::new(new)),
@@ -517,39 +572,84 @@ impl Scene {
         let (general, frame) = (&self.world.general, &mut self.frame);
         frame.screen = self.size.map(|side| side as f32);
         (frame.ambient, frame.skylight) = (general.ambient_color, general.skylight_color);
+        frame.lights = Lights::collect(&self.world);
+        let fog = |on: bool, [red, green, blue]: [f32; 3], [start, end]: [f32; 2], [thin, thick]: [f32; 2]| {
+            let length = if end == start { 1e-5 } else { end - start };
+            let density = if on { [thin, thick - thin] } else { [0.0; 2] };
+            [[red, green, blue, 1.0], [start, length, density[0], density[1]]]
+        };
+        frame.fog_distance = fog(
+            general.fog_distance,
+            general.fog_distance_color,
+            [general.fog_distance_start, general.fog_distance_end],
+            [general.fog_distance_start_density, general.fog_distance_end_density],
+        );
+        frame.fog_height = fog(
+            general.fog_height,
+            general.fog_height_color,
+            [general.fog_height_start, general.fog_height_end],
+            [general.fog_height_start_density, general.fog_height_end_density],
+        );
         self.camera.look(&self.world, &self.builtin.fit, frame);
     }
 
     /// The order in which layers are drawn. A layer whose picture others use comes before the first of them, and once
     /// more when it is its turn to be drawn to the scene.
     fn turns(&self) -> Vec<Turn> {
-        let mut turns = Vec::with_capacity(self.world.order.len());
+        let world = &self.world;
+        let mut turns = Vec::with_capacity(world.order.len());
         let mut shared = HashSet::new();
-        for &index in self.world.order.iter().filter(|&&index| self.world.objects[index].shown) {
-            self.share_first(index, &mut turns, &mut shared, 0);
-            if matches!(self.things[index], Thing::Layer(_) | Thing::Dust(_)) {
-                turns.push(Turn::Draw(index));
+        let mut shown = world.order.iter().copied().filter(|&index| world.objects[index].shown).collect::<Vec<_>>();
+        let mut add = |index: usize, round: Round| {
+            let is_part = match &self.things[index] {
+                Thing::Layer(layer) => round.has(layer.is_sheer()),
+                Thing::Dust(_) => round.has(true),
+                Thing::Body(body) => body.has(round),
+                Thing::Nothing | Thing::Waiting => false,
+            };
+            if is_part {
+                self.share_first(index, &mut turns, &mut shared, 0);
+                turns.push(Turn::Draw(index, round));
             }
+        };
+        if !world.transparent_sorting || world.size.is_some() {
+            if world.custom_order {
+                shown.sort_by_key(|&index| world.objects[index].sort_order);
+            }
+            shown.into_iter().for_each(|index| add(index, Round::Only));
+            return turns;
         }
+        shown.iter().for_each(|&index| add(index, Round::Solid));
+        let forward = std::array::from_fn(|row| -self.frame.view.0[row][2]);
+        let far = |index: usize| dot(world.objects[index].matrix.origin(), forward);
+        shown.sort_by(|&one, &other| {
+            let order = |index: usize| world.objects[index].sort_order;
+            far(other).total_cmp(&far(one)).then(order(one).cmp(&order(other)))
+        });
+        shown.into_iter().for_each(|index| add(index, Round::Sheer));
         turns
     }
 
-    /// Adds the turns of the layers that a layer needs, and of itself if others need it.
+    /// Adds the turns of the layers that an object needs, and of itself if others need it.
     fn share_first(&self, index: usize, turns: &mut Vec<Turn>, shared: &mut HashSet<usize>, depth: usize) {
-        let Thing::Layer(layer) = &self.things[index] else { return };
         // Layers may need each other. Then one of them gets the picture from the frame before.
         if depth > 20 || shared.contains(&index) {
             return;
         }
-        if layer.wanted {
+        let (needs, wanted): (Vec<_>, _) = match &self.things[index] {
+            Thing::Layer(layer) => (layer.needs(&self.world.objects[index]).collect(), layer.wanted),
+            Thing::Body(body) => (body.needs().collect(), false),
+            _ => return,
+        };
+        if wanted {
             shared.insert(index);
         }
-        for id in layer.needs(&self.world.objects[index]) {
+        for id in needs {
             if let Some(other) = self.world.objects.iter().position(|object| object.id == id && !object.removed) {
                 self.share_first(other, turns, shared, depth + 1);
             }
         }
-        if layer.wanted {
+        if wanted {
             turns.push(Turn::Share(index));
         }
     }
@@ -588,14 +688,19 @@ impl Scene {
         let scope = Scope { painter, pool, frame, format, pictures, choices, hdr: *hdr };
         let mut prepared = HashMap::new();
         for turn in &turns {
-            let (index, shown) = match *turn {
-                Turn::Share(index) => (index, false),
-                Turn::Draw(index) => (index, true),
+            let (index, round) = match *turn {
+                Turn::Share(index) => (index, None),
+                Turn::Draw(index, round) => (index, Some(round)),
             };
-            let object = &world.objects[index];
+            let (object, shown) = (&world.objects[index], round.is_some());
             if let Thing::Dust(dust) = &mut things[index] {
                 let view_projections = [frame.view_projection, camera.deep];
                 changed |= dust.prepare(&scope, camera.offset(world, index), view_projections, changed);
+                continue;
+            }
+            if let (Thing::Body(body), Some(round)) = (&mut things[index], round) {
+                let (model, view_projection) = place(world, camera, frame, index);
+                changed |= body.prepare(&scope, Placement { model, view_projection }, round, changed);
                 continue;
             }
             let (Thing::Layer(layer), Some(look)) = (&mut things[index], object.look()) else { continue };
@@ -625,23 +730,41 @@ impl Scene {
         changed
     }
 
+    /// Gets the buffer that keeps what is in front, if the scene needs one.
+    fn depth_for(&mut self, surface: &Surface) -> Result<Option<ID3D11DepthStencilView>> {
+        if self.world.size.is_some() && !self.things.iter().any(|thing| matches!(thing, Thing::Body(_))) {
+            return Ok(None);
+        }
+        let size = [surface.width, surface.height];
+        if self.depth.as_ref().is_none_or(|(_, known)| *known != size) {
+            let depth = self.painter.gpu.depth(size[0], size[1]);
+            self.depth = Some((depth.map_err(|error| format!("there is no room for the depth: {error}"))?, size));
+        }
+        Ok(self.depth.as_ref().map(|(depth, _)| depth.clone()))
+    }
+
     /// Draws the picture that [`Scene::prepare`] worked out.
     pub fn draw(&mut self, surface: &Surface) {
         let mut errors = Vec::new();
         let format = self.format();
+        let depth = self.depth_for(surface).unwrap_or_else(|error| {
+            errors.push(error);
+            None
+        });
         let Self { painter, pool, frame, pictures, choices, world, things, drawn, hdr, bloom, finish, .. } = self;
         let scope = Scope { painter, pool, frame, format, pictures, choices, hdr: *hdr };
         // Colors that are brighter than white need a picture of their own.
         let bright = hdr.then(|| pool.take([surface.width, surface.height], BRIGHT, false));
         let bright = bright.and_then(|result| result.map_err(|error| errors.push(error)).ok());
         let picture = bright.as_ref().map_or(surface, |bright| bright);
-        let mut canvas = Canvas::new(picture.clone(), None);
+        let mut canvas = Canvas::new(picture.clone(), depth);
         canvas.clear(painter, drawn.1);
         for turn in &drawn.0 {
-            let (Turn::Share(index) | Turn::Draw(index)) = *turn;
+            let (Turn::Share(index) | Turn::Draw(index, _)) = *turn;
             let result = match (&mut things[index], turn) {
                 (Thing::Layer(layer), Turn::Share(_)) => layer.share(&scope, &mut canvas),
-                (Thing::Layer(layer), Turn::Draw(_)) => layer.draw(&scope, &mut canvas),
+                (Thing::Layer(layer), Turn::Draw(..)) => layer.draw(&scope, &mut canvas),
+                (Thing::Body(body), Turn::Draw(_, round)) => body.draw(&scope, &mut canvas, *round),
                 (Thing::Dust(dust), _) => dust.draw(&scope, &mut canvas),
                 _ => continue,
             };
@@ -667,8 +790,8 @@ impl Scene {
 enum Turn {
     /// Its picture is made for other layers.
     Share(usize),
-    /// It is drawn to the scene.
-    Draw(usize),
+    /// It is drawn to the scene, or a part of it.
+    Draw(usize, Round),
 }
 
 /// Where a layer is in the scene, and how it gets from there to the screen.
@@ -683,6 +806,13 @@ fn place(world: &World, camera: &Camera, frame: &Frame, index: usize) -> (Matrix
     }
     let deep = world.size.is_some() && look.is_some_and(|look| look.perspective);
     (model, if deep { camera.deep } else { frame.view_projection })
+}
+
+/// The number of pixels for one unit of something in the middle of its own space.
+fn scale_on_screen(matrix: &Matrix, screen: [f32; 2]) -> f32 {
+    let distance = matrix.0[3][3].abs().max(1e-6);
+    let length = |row: &[f32; 4]| (row[0] * screen[0] / 2.0).hypot(row[1] * screen[1] / 2.0) / distance;
+    length(&matrix.0[0]).max(length(&matrix.0[1]))
 }
 
 /// How far something has to move that keeps its distance from an edge of the screen.

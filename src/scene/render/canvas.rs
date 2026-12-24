@@ -35,7 +35,7 @@ impl Canvas {
 
     pub fn clear_depth(&self, painter: &Painter) {
         if let Some(depth) = &self.depth {
-            unsafe { painter.gpu.context.ClearDepthStencilView(depth, D3D11_CLEAR_DEPTH.0, 1.0, 0) };
+            unsafe { painter.gpu.context.ClearDepthStencilView(depth, D3D11_CLEAR_DEPTH.0, 0.0, 0) };
         }
     }
 

@@ -21,6 +21,8 @@ pub struct Texture {
     /// The size of the texture, and of the picture in its top left corner.
     pub resolution: [f32; 4],
     pub format: Format,
+    /// Which of its colors are masks for a material, as bits.
+    pub masks: u32,
     pub unfiltered: bool,
     pub clamped: bool,
     pub mips: usize,
@@ -57,6 +59,7 @@ impl Texture {
             views: OnceLock::new(),
             resolution: [width, height, texture.image_width, texture.image_height].map(|side| side.max(1) as f32),
             format: texture.format,
+            masks: texture.flags.masks(),
             unfiltered: texture.flags.unfiltered(),
             clamped: texture.flags.clamped(),
             mips: texture.images.first().map_or(1, Vec::len),
@@ -108,6 +111,7 @@ impl Texture {
             views: OnceLock::from(Views(vec![surface.view.clone()])),
             resolution: [width, height, width, height],
             format: Format::Rgba8,
+            masks: 0,
             unfiltered: false,
             clamped: true,
             mips: surface.mips as usize,
@@ -136,6 +140,7 @@ impl Texture {
             views: OnceLock::from(Views(vec![view])),
             resolution: [width, height, width, height],
             format,
+            masks: 0,
             unfiltered: false,
             clamped: true,
             mips: 1,

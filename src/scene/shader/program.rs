@@ -23,6 +23,8 @@ pub struct Program {
     pub combos: Vec<(String, i32)>,
     pub parameters: Vec<Parameter>,
     pub samplers: Vec<Sampler>,
+    /// Whether it works out the light itself, for which it has to know how many lights there can be.
+    pub lit: bool,
 }
 
 /// A value that materials can set.
@@ -49,6 +51,8 @@ pub struct Sampler {
     pub require_any: bool,
     /// Whether the shader wants to know the pixel format, as `TEX1FORMAT`.
     pub wants_format: bool,
+    /// The switches for each color of a texture that holds up to four masks. The texture says which of them it has.
+    pub masks: Vec<String>,
 }
 
 /// One combination of the switches, in HLSL.
@@ -75,6 +79,7 @@ impl Program {
             combos: Vec::new(),
             parameters: Vec::new(),
             samplers: Vec::new(),
+            lit: false,
         };
         let mut seen = HashSet::new();
         for source in [program.vertex.clone(), program.pixel.clone()] {
@@ -97,6 +102,8 @@ impl Program {
                 {
                     self.describe(files, &source, seen);
                 }
+            } else if line.starts_with("#require") || line.starts_with("#if LIGHTS_DIRECTIONAL") {
+                self.lit = true;
             } else if let Some((_, json)) = line.strip_prefix("//").and_then(|comment| comment.split_once("[COMBO]")) {
                 let Ok(json) = parse_json(json.trim().as_bytes()) else { continue };
                 if let Some(name) = json["combo"].as_str() {
@@ -125,6 +132,7 @@ impl Program {
     fn sampler(&mut self, slot: usize, json: &Value) {
         let text = |name: &str| json[name].as_str().filter(|text| !text.is_empty()).map(str::to_owned);
         let require = json["require"].as_object().into_iter().flatten();
+        let masks = json["components"].as_array().into_iter().flatten();
         let sampler = Sampler {
             slot,
             default: text("default"),
@@ -132,6 +140,7 @@ impl Program {
             require: require.map(|(name, value)| (name.to_uppercase(), value.as_i64().unwrap_or(1) as i32)).collect(),
             require_any: json["requireany"].as_bool().unwrap_or_default(),
             wants_format: json["formatcombo"].as_bool().unwrap_or_default(),
+            masks: masks.map(|mask| mask["combo"].as_str().unwrap_or_default().to_uppercase()).collect(),
         };
         // Both stages may use the same texture, and only one of them has to say more about it.
         match self.samplers.iter_mut().find(|sampler| sampler.slot == slot) {
@@ -143,6 +152,9 @@ impl Program {
                     known.require_any = sampler.require_any;
                 }
                 known.wants_format |= sampler.wants_format;
+                if known.masks.is_empty() {
+                    known.masks = sampler.masks;
+                }
             }
             None => self.samplers.push(sampler),
         }
