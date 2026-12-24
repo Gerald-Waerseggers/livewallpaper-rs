@@ -13,6 +13,7 @@ pub mod project;
 pub mod quality;
 pub mod scene;
 pub mod show;
+pub mod sound;
 pub mod video;
 
 /// Errors are texts for the log and for the settings window.

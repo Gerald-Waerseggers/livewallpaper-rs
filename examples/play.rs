@@ -6,6 +6,7 @@
 //! Without `--desktop` it opens a window, but not on the screen. With it the wallpaper lies behind all others that are
 //! there already.
 
+use livewallpaper_rs::audio::loudness;
 use livewallpaper_rs::display::{self, Area};
 use livewallpaper_rs::project::Project;
 use livewallpaper_rs::quality::Quality;
@@ -18,19 +19,23 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
 };
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::core::Owned;
 
 fn main() -> Result<(), String> {
-    _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    unsafe {
+        _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
     let (mut file, mut next, mut save, mut flipped, mut pause) = (None, None, None, false, false);
     let (mut size, mut on_desktop, mut seconds, mut fps, mut effect) = ([1280, 720], false, 5.0, 30.0, 0);
     let (mut values, mut quality) = (BTreeMap::new(), Quality::default());
@@ -163,6 +168,12 @@ fn measure(seconds: f64, fps: f64) {
         mebibytes(|memory| memory.PrivateUsage),
         processes.len(),
     );
+    let ids: Vec<u32> = processes.iter().map(|process| unsafe { GetProcessId(**process) }).collect();
+    let loudest = (0..20).map(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        loudness(|id| ids.contains(&id))
+    });
+    println!("the loudest sound was {:.6}", loudest.fold(0.0, f32::max));
 }
 
 /// This process and all that it has started.

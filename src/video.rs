@@ -3,6 +3,7 @@
 
 use crate::Result;
 use crate::gpu::{Gpu, Surface};
+use crate::mapped::Contents;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use windows::Win32::Foundation::{RECT, S_OK};
@@ -10,7 +11,6 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::core::{BSTR, HRESULT, Interface, implement};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,10 +33,10 @@ pub struct Video {
 }
 
 /// Media Foundation is started as long as one of these exists.
-struct Platform;
+pub(crate) struct Platform;
 
 impl Platform {
-    fn start() -> windows::core::Result<Self> {
+    pub(crate) fn start() -> windows::core::Result<Self> {
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
         Ok(Self)
     }
@@ -96,11 +96,10 @@ impl Video {
     }
 
     /// Plays a file that is in memory.
-    pub fn read(gpu: &Gpu, data: &[u8], wake: impl Fn() + Send + 'static) -> Result<Self> {
+    pub fn read(gpu: &Gpu, data: &Contents, wake: impl Fn() + Send + 'static) -> Result<Self> {
         let video = Self::new(gpu, wake)?;
         let load = || unsafe {
-            let stream = SHCreateMemStream(Some(data)).ok_or_else(windows::core::Error::empty)?;
-            let bytes = MFCreateMFByteStreamOnStream(&stream)?;
+            let bytes = MFCreateMFByteStreamOnStream(&data.stream())?;
             video.engine.SetSourceFromByteStream(&bytes, &BSTR::from("video.mp4"))
         };
         load().map_err(broken)?;

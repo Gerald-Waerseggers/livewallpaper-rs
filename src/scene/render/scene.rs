@@ -26,6 +26,7 @@ use crate::scene::object::{Kind, Look, Medium};
 use crate::scene::particles::Around;
 use crate::scene::script::{Scripts, Storage};
 use crate::scene::shader::program::Combos;
+use crate::scene::sounds::Sounds;
 use crate::scene::text::Fonts;
 use crate::scene::value::Value;
 use crate::scene::world::{Request, World};
@@ -96,6 +97,7 @@ pub struct Scene {
     /// The seconds since anything wanted to hear the music.
     unheard: f32,
     songs: Option<media::Listener>,
+    sounds: Sounds,
     /// The layers whose pictures are used by others.
     wanted: HashSet<i64>,
     /// What was drawn the last time, and the color behind everything.
@@ -155,6 +157,7 @@ impl Scene {
             music: None,
             unheard: 0.0,
             songs: None,
+            sounds: Sounds::new(files.clone()),
             wanted: HashSet::new(),
             drawn: Default::default(),
             seconds: 0.0,
@@ -373,9 +376,15 @@ impl Scene {
     pub fn pause(&mut self, paused: bool) {
         self.choices.pause(paused);
         self.films.iter().for_each(|film| film.pause(paused));
+        self.sounds.pause(paused);
         if paused {
             self.music = None;
         }
+    }
+
+    /// The volume of all sounds from 0 to 1. A new scene is silent.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.sounds.set_volume(volume);
     }
 
     /// The number of pixels for one unit of the scene.
@@ -439,6 +448,8 @@ impl Scene {
             self.write_texts();
         }
         self.move_particles();
+        self.sounds.advance(&mut self.world, &self.frame.view);
+        self.problems.append(&mut self.sounds.problems);
     }
 
     /// Lets all systems of particles go on.

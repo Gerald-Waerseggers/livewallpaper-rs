@@ -387,9 +387,10 @@ impl Playback {
         self.jumps += 1;
     }
 
-    /// Goes on, or starts again after the end.
+    /// Goes on, or starts again after the end. A sound that is still playing starts again, too.
     pub fn play(&mut self) {
-        if !self.looped && self.duration > 0.0 && self.seconds >= self.duration {
+        let is_over = !self.looped && self.duration > 0.0 && self.seconds >= self.duration;
+        if is_over || (self.medium == Medium::Sound && self.playing) {
             self.go_to(0.0);
         }
         self.playing = true;
@@ -750,6 +751,11 @@ pub struct Sound {
     pub min_time: f32,
     pub max_time: f32,
     pub silent_start: bool,
+    /// Whether it gets quieter with the distance, and comes from the side where the object is.
+    pub spatial: bool,
+    pub attenuation: f32,
+    /// Closer than this it does not get louder.
+    pub min_distance: f32,
 }
 
 impl Default for Sound {
@@ -758,9 +764,12 @@ impl Default for Sound {
             files: Vec::new(),
             mode: "loop".to_owned(),
             volume: 1.0,
-            min_time: 0.0,
-            max_time: 0.0,
+            min_time: 1.0,
+            max_time: 5.0,
             silent_start: false,
+            spatial: false,
+            attenuation: 1.0,
+            min_distance: 1.0,
         }
     }
 }
@@ -771,6 +780,9 @@ properties!(Sound {
     "mintime" => min_time,
     "maxtime" => max_time,
     "startsilent" => silent_start,
+    "spatialization" => spatial,
+    "attenuation" => attenuation,
+    "mindistance" => min_distance,
 });
 
 #[derive(Clone, Debug)]

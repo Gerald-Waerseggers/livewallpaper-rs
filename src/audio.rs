@@ -8,9 +8,10 @@
 use std::f32::consts::{PI, TAU};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
-use windows::core::PWSTR;
+use windows::core::{Interface, PWSTR};
 
 /// The loudness of each range of notes, on the left and on the right.
 pub type Bands = [[f32; 64]; 2];
@@ -135,6 +136,28 @@ impl Listener {
         }
         Spectrum::new(std::array::from_fn(|side| std::array::from_fn(|band| self.last[side * 64 + band])))
     }
+}
+
+/// How loud some programs are at the moment, from 0 to 1. `is_meant` gets the number of each process that plays something.
+/// The thread has to use COM.
+pub fn loudness(is_meant: impl Fn(u32) -> bool) -> f32 {
+    let measure = || unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let devices = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let mut loudest = 0.0_f32;
+        for device in 0..devices.GetCount()? {
+            let manager: IAudioSessionManager2 = devices.Item(device)?.Activate(CLSCTX_ALL, None)?;
+            let sessions = manager.GetSessionEnumerator()?;
+            for session in 0..sessions.GetCount()? {
+                let session: IAudioSessionControl2 = sessions.GetSession(session)?.cast()?;
+                if session.GetState()? == AudioSessionStateActive && is_meant(session.GetProcessId()?) {
+                    loudest = loudest.max(session.cast::<IAudioMeterInformation>()?.GetPeakValue()?);
+                }
+            }
+        }
+        Ok::<_, windows::core::Error>(loudest)
+    };
+    measure().unwrap_or_default()
 }
 
 fn highest(values: &[f32]) -> f32 {

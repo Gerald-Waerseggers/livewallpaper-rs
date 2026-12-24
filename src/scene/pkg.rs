@@ -6,13 +6,14 @@
 
 use super::reader::Reader;
 use crate::Result;
-use crate::mapped::Mapped;
+use crate::mapped::{Contents, Mapped};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 pub struct Package {
-    file: Mapped,
+    file: Arc<Mapped>,
     version: u32,
     /// By name in lower case: the scenes do not always write a name the way the package does.
     entries: HashMap<String, Entry>,
@@ -44,15 +45,15 @@ impl Package {
             }
             entries.insert(name.to_lowercase(), Entry { name, place });
         }
-        Ok(Self { file, version, entries })
+        Ok(Self { file: Arc::new(file), version, entries })
     }
 
     pub fn version(&self) -> u32 {
         self.version
     }
 
-    pub fn get(&self, name: &str) -> Option<&[u8]> {
-        self.entries.get(&name.to_lowercase()).map(|entry| &self.file[entry.place.clone()])
+    pub fn get(&self, name: &str) -> Option<Contents> {
+        self.entries.get(&name.to_lowercase()).map(|entry| Contents::part(&self.file, entry.place.clone()))
     }
 
     /// The names and sizes of all files, sorted by name.

@@ -157,7 +157,7 @@ impl Film {
         let data = files.read(&super::texture::file_name(&texture.name))?;
         let file = tex::Texture::read(&data)?;
         let video = file.images.first().and_then(|mips| mips.first()).ok_or("the texture has no video")?;
-        let mut film = Self::new(Video::read(gpu, &video.data()?, || {})?);
+        let mut film = Self::new(Video::read(gpu, &video.data()?.into_owned().into(), || {})?);
         film.texture = Some(texture.clone());
         Ok(film)
     }

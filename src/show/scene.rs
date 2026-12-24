@@ -137,7 +137,9 @@ impl super::Player for Player {
         self.recolor(&builtin.colors)
     }
 
-    fn set_volume(&mut self, _volume: f32) {}
+    fn set_volume(&mut self, volume: f32) {
+        self.scene.set_volume(volume);
+    }
 
     fn pause(&mut self, paused: bool) {
         self.scene.pause(paused);

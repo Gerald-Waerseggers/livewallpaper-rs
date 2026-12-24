@@ -2,9 +2,8 @@
 
 use super::pkg::Package;
 use crate::Result;
-use crate::mapped::Mapped;
+use crate::mapped::{Contents, Mapped};
 use serde_json::Value;
-use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 
 pub struct Files {
@@ -14,23 +13,6 @@ pub struct Files {
 enum Place {
     Package(Package),
     Folder(PathBuf),
-}
-
-/// The contents of a file, which stay on disk until they are looked at.
-pub enum Contents<'a> {
-    InPackage(&'a [u8]),
-    File(Mapped),
-}
-
-impl Deref for Contents<'_> {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::InPackage(data) => data,
-            Self::File(data) => data,
-        }
-    }
 }
 
 impl Files {
@@ -52,20 +34,21 @@ impl Files {
         Self { places: vec![Place::Folder(folder.to_owned())] }
     }
 
-    pub fn find(&self, name: &str) -> Option<Contents<'_>> {
+    /// The contents stay on disk until they are looked at.
+    pub fn find(&self, name: &str) -> Option<Contents> {
         self.places.iter().find_map(|place| match place {
-            Place::Package(package) => package.get(name).map(Contents::InPackage),
+            Place::Package(package) => package.get(name),
             Place::Folder(folder) => {
                 // The names come from the Workshop, so none of them may lead out of the folder.
                 let name = Path::new(name);
                 let inside = name.components().all(|part| matches!(part, Component::Normal(_)));
                 let path = inside.then(|| folder.join(name)).filter(|path| path.is_file())?;
-                Mapped::open(&path).ok().map(Contents::File)
+                Mapped::open(&path).ok().map(Contents::from)
             }
         })
     }
 
-    pub fn read(&self, name: &str) -> Result<Contents<'_>> {
+    pub fn read(&self, name: &str) -> Result<Contents> {
         self.find(name).ok_or_else(|| format!("{name} is missing"))
     }
 

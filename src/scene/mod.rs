@@ -12,6 +12,7 @@ pub mod reader;
 pub mod render;
 pub mod script;
 pub mod shader;
+pub mod sounds;
 pub mod tex;
 pub mod text;
 pub mod value;

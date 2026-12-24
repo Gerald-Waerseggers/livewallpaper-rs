@@ -28,13 +28,13 @@ fn main() -> Result<()> {
                 }
                 let path = Path::new(folder).join(name);
                 std::fs::create_dir_all(path.parent().unwrap()).map_err(|error| error.to_string())?;
-                std::fs::write(&path, package.get(name).unwrap()).map_err(|error| error.to_string())?;
+                std::fs::write(&path, &*package.get(name).unwrap()).map_err(|error| error.to_string())?;
             }
         }
         [package, name] => {
             let package = Package::open(Path::new(package))?;
             let contents = package.get(name).ok_or("there is no such file in the package")?;
-            std::io::stdout().write_all(contents).map_err(|error| error.to_string())?;
+            std::io::stdout().write_all(&contents).map_err(|error| error.to_string())?;
         }
         _ => return Err("usage: describe <package> [<name> | --out <folder>]".to_owned()),
     }
