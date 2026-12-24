@@ -115,7 +115,7 @@ impl Dust {
         let particles = particles.clone();
         let mut problems = Vec::new();
         let file = File::load(loader.files, &particles.file, &mut problems)?;
-        let (flat, hdr) = (world.size.is_some(), world.general.hdr);
+        let (flat, hdr) = (world.size.is_some(), loader.hdr);
         let mut reading = Reading::new(flat, hdr, &particles.instance);
         let definition = file.read(&mut reading);
         let missing = reading.unknown.iter().map(|name| format!("particles with {name} are not supported"));
@@ -313,13 +313,15 @@ impl Brush {
         definition: &Definition,
     ) -> Result<Self> {
         let texture = material.textures.first().cloned().flatten().and_then(|name| loader.textures.get(&name));
+        // Many of these textures are only gray, with or without transparency. The shader has to know how to read them.
+        let format = texture.as_ref().map_or(0, |texture| texture.format as i32);
         let sheet = texture.filter(|texture| !texture.frames.is_empty()).and_then(|texture| {
             let [width, height, inner, _] = texture.resolution;
             let [across, down] = texture.frame_size?;
             Some(([across / width, down / height, texture.frames.len() as f32, down / across], inner < width))
         });
         let mut material = material.clone();
-        let mut combos = Vec::new();
+        let mut combos = vec![("TEX0FORMAT", format)];
         if let Some((_, is_padded)) = sheet {
             combos.push(("SPRITESHEET", 1));
             combos.push(("SPRITESHEETBLEND", i32::from(definition.blends_frames())));

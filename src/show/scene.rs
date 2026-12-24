@@ -49,6 +49,7 @@ impl Player {
             properties: order.values.clone(),
             shortcuts: project.shortcuts(),
             storage: Storage { own: kept(&storage).unwrap_or_default(), shared: kept(&shared).unwrap_or_default() },
+            quality: order.options.quality,
         };
         let mut player = Self {
             scene: Scene::open(&gpu, source, size)?,

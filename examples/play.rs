@@ -1,13 +1,14 @@
 //! Plays a wallpaper for a while, and says how much work that is.
 //!
 //! `cargo run --release --example play -- <wallpaper> [--size 1280x720] [--desktop] [--seconds 5] [--fps 30]
-//! [--flip] [--pause] [--set name=value] [--next <wallpaper> --effect 3] [--save <picture.png>]`
+//! [--flip] [--pause] [--glow full] [--set name=value] [--next <wallpaper> --effect 3] [--save <picture.png>]`
 //!
 //! Without `--desktop` it opens a window, but not on the screen. With it the wallpaper lies behind all others that are
 //! there already.
 
 use livewallpaper_rs::display::{self, Area};
 use livewallpaper_rs::project::Project;
+use livewallpaper_rs::quality::Quality;
 use livewallpaper_rs::scene::value::Value;
 use livewallpaper_rs::show::leave::Transition;
 use livewallpaper_rs::show::stage::{Spot, SpotKind};
@@ -32,7 +33,7 @@ fn main() -> Result<(), String> {
     _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let (mut file, mut next, mut save, mut flipped, mut pause) = (None, None, None, false, false);
     let (mut size, mut on_desktop, mut seconds, mut fps, mut effect) = ([1280, 720], false, 5.0, 30.0, 0);
-    let mut values = BTreeMap::new();
+    let (mut values, mut quality) = (BTreeMap::new(), Quality::default());
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
@@ -48,6 +49,7 @@ fn main() -> Result<(), String> {
             "--pause" => pause = true,
             "--seconds" => seconds = number(value()?)?,
             "--fps" => fps = number(value()?)?,
+            "--glow" => quality.glow = value()?.parse()?,
             "--effect" => effect = number(value()?)? as usize,
             "--next" => next = Some(value()?),
             "--save" => save = Some(PathBuf::from(value()?)),
@@ -79,7 +81,7 @@ fn main() -> Result<(), String> {
             values: all,
             spots: vec![spot.clone()],
             refresh: display.refresh,
-            options: Options { fps, muted: false, paused: false, repeat: true },
+            options: Options { fps, muted: false, paused: false, repeat: true, quality },
             folders: Folders {
                 assets: r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\assets".into(),
                 cache: Some("target/shaders".into()),

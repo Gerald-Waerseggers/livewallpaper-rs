@@ -10,6 +10,7 @@ pub mod mapped;
 pub mod media;
 pub mod picture;
 pub mod project;
+pub mod quality;
 pub mod scene;
 pub mod show;
 pub mod video;

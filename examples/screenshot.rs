@@ -2,11 +2,13 @@
 //!
 //! `cargo run --release --example screenshot -- <scene> <picture.png> [--size 1920x1080] [--time 5] [--set name=value]`
 //!
-//! `--only 12,15` draws nothing but the layers with these numbers.
+//! `--only 12,15` draws nothing but the layers with these numbers. `--glow off`, `--glow simple` and `--glow full` choose
+//! what happens to bright things.
 
 use livewallpaper_rs::gpu::Gpu;
 use livewallpaper_rs::picture::Picture;
 use livewallpaper_rs::project::Project;
+use livewallpaper_rs::quality::Quality;
 use livewallpaper_rs::scene::render::scene::{Scene, Source};
 use livewallpaper_rs::scene::value::Value;
 use std::collections::BTreeMap;
@@ -18,6 +20,7 @@ fn main() -> Result<(), String> {
     let mut names = Vec::new();
     let (mut size, mut time, mut properties) = ([1920, 1080], 5.0, BTreeMap::new());
     let mut only: Option<Vec<i64>> = None;
+    let mut quality = Quality::default();
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
@@ -27,6 +30,7 @@ fn main() -> Result<(), String> {
                 let (width, height) = value.split_once('x').ok_or("the size looks like 1920x1080")?;
                 size = [width, height].map(|side| side.parse().unwrap_or(1080));
             }
+            "--glow" => quality.glow = value()?.parse()?,
             "--time" => time = value()?.parse::<f32>().map_err(|error| error.to_string())?,
             "--only" => only = Some(value()?.split(',').filter_map(|id| id.parse().ok()).collect()),
             "--set" => {
@@ -52,6 +56,7 @@ fn main() -> Result<(), String> {
         properties: all,
         shortcuts: project.shortcuts(),
         storage: Default::default(),
+        quality,
     };
     let mut scene = Scene::open(&gpu, source, size)?;
     println!("loaded in {:?}", start.elapsed());

@@ -37,6 +37,8 @@ pub struct Loader<'a> {
     /// The number of pixels for one unit of the scene.
     pub scale: f32,
     pub choices: &'a RefCell<Choices>,
+    /// Whether colors can be brighter than white.
+    pub hdr: bool,
 }
 
 /// What is the same for all layers in one frame.
@@ -49,6 +51,8 @@ pub struct Scope<'a> {
     /// The finished pictures of layers that other layers use, by the number of the layer.
     pub pictures: &'a RefCell<HashMap<i64, Shared>>,
     pub choices: &'a Choices,
+    /// Whether colors can be brighter than white.
+    pub hdr: bool,
 }
 
 pub struct Shared {

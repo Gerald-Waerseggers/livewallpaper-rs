@@ -1,5 +1,6 @@
 //! Plays a scene.
 
+use super::bloom::{BRIGHT, Bloom, Finish};
 use super::camera::Camera;
 use super::canvas::Canvas;
 use super::chain::{Loader, Placement, Scope, Shared};
@@ -17,6 +18,7 @@ use crate::audio::{self, Spectrum};
 use crate::builtin::Builtin;
 use crate::gpu::{Gpu, Surface};
 use crate::media::{self, News, Song, Timeline};
+use crate::quality::{Glow, Quality};
 use crate::scene::files::Files;
 use crate::scene::material::Model;
 use crate::scene::math::Matrix;
@@ -51,6 +53,7 @@ pub struct Source {
     pub shortcuts: Vec<String>,
     /// What the scripts kept from the last time.
     pub storage: Storage,
+    pub quality: Quality,
 }
 
 /// How an object is drawn.
@@ -77,7 +80,13 @@ pub struct Scene {
     things: Vec<Thing>,
     combos: Combos,
     size: [u32; 2],
-    format: DXGI_FORMAT,
+    quality: Quality,
+    /// Whether colors can be brighter than white.
+    hdr: bool,
+    /// Only there while the scene glows.
+    bloom: Option<Bloom>,
+    /// Only there when the scene needs it.
+    finish: Option<Finish>,
     frame: Frame,
     pictures: RefCell<HashMap<i64, Shared>>,
     choices: Choices,
@@ -113,7 +122,8 @@ impl Scene {
         }
         let mut combos = Combos::new();
         combos.insert("SCENE_ORTHO".to_owned(), i32::from(world.size.is_some()));
-        if world.general.hdr {
+        let hdr = world.general.hdr && source.quality.glow == Glow::Full;
+        if hdr {
             combos.insert("HDR".to_owned(), 1);
         }
         let library = Library::new(gpu, source.cache, source.project);
@@ -134,7 +144,10 @@ impl Scene {
             shortcuts: source.shortcuts,
             combos,
             size,
-            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            quality: source.quality,
+            hdr,
+            bloom: None,
+            finish: None,
             frame: Frame::default(),
             pictures: RefCell::default(),
             choices: Choices::default(),
@@ -226,11 +239,12 @@ impl Scene {
             return;
         }
         let screen = self.size.map(|side| side as f32);
-        let scale = self.scale();
+        let (scale, hdr) = (self.scale(), self.hdr);
         let Self { painter, library, files, known, world, things, combos, problems, wanted, pictures, .. } = self;
         let choices = RefCell::new(std::mem::take(&mut self.choices));
         let ((), errors) = with_textures(&painter.gpu, files, known, |textures| {
-            let loader = Loader { painter, files, library, textures, combos, screen, scale, choices: &choices };
+            let choices = &choices;
+            let loader = Loader { painter, files, library, textures, combos, screen, scale, choices, hdr };
             for index in missing {
                 let object = &world.objects[index];
                 let (id, name) = (object.id, object.name.clone());
@@ -529,6 +543,26 @@ impl Scene {
         }
     }
 
+    /// The format of all pictures that do not ask for another one.
+    fn format(&self) -> DXGI_FORMAT {
+        if self.hdr { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_R8G8B8A8_UNORM }
+    }
+
+    /// Loads what is needed after everything has been drawn. Says whether the scene begins or stops to glow.
+    fn load_finish(&mut self) -> bool {
+        let glows = self.world.general.bloom && self.quality.glow != Glow::Off;
+        let Self { files, library, problems, .. } = self;
+        let mut check = |error: String| problems.push(format!("the glow cannot be drawn: {error}"));
+        let changed = glows != self.bloom.is_some();
+        if changed {
+            self.bloom = glows.then(|| Bloom::load(files, library, self.hdr).map_err(&mut check).ok()).flatten();
+        }
+        if self.finish.is_none() && (self.hdr || self.camera.visibility(&self.world) < 1.0) {
+            self.finish = Finish::load(files, library).map_err(check).ok();
+        }
+        changed
+    }
+
     /// Works out the next picture. Says whether it differs from the one before.
     pub fn prepare(&mut self) -> bool {
         self.look();
@@ -537,8 +571,10 @@ impl Scene {
         let turns = self.turns();
         let mut changed = color != self.drawn.1 || turns != self.drawn.0;
         let mut errors = Vec::new();
-        let Self { painter, pool, frame, format, pictures, choices, world, things, camera, .. } = self;
-        let scope = Scope { painter, pool, frame, format: *format, pictures, choices };
+        changed |= self.load_finish();
+        let format = self.format();
+        let Self { painter, pool, frame, pictures, choices, world, things, camera, hdr, .. } = self;
+        let scope = Scope { painter, pool, frame, format, pictures, choices, hdr: *hdr };
         let mut prepared = HashMap::new();
         for turn in &turns {
             let (index, shown) = match *turn {
@@ -567,6 +603,12 @@ impl Scene {
                 Err(error) => errors.push(format!("layer \"{}\": {error}", object.name)),
             }
         }
+        if let Some(bloom) = &mut self.bloom {
+            changed |= bloom.prepare(&world.general, self.size);
+        }
+        if let Some(finish) = &mut self.finish {
+            changed |= finish.prepare(&scope, 1.0 - camera.visibility(world), world.properties.get("schemecolor"));
+        }
         self.drawn = (turns, color);
         self.problems.extend(errors);
         changed
@@ -575,9 +617,14 @@ impl Scene {
     /// Draws the picture that [`Scene::prepare`] worked out.
     pub fn draw(&mut self, surface: &Surface) {
         let mut errors = Vec::new();
-        let Self { painter, pool, frame, format, pictures, choices, world, things, drawn, .. } = self;
-        let scope = Scope { painter, pool, frame, format: *format, pictures, choices };
-        let mut canvas = Canvas::new(surface.clone(), None);
+        let format = self.format();
+        let Self { painter, pool, frame, pictures, choices, world, things, drawn, hdr, bloom, finish, .. } = self;
+        let scope = Scope { painter, pool, frame, format, pictures, choices, hdr: *hdr };
+        // Colors that are brighter than white need a picture of their own.
+        let bright = hdr.then(|| pool.take([surface.width, surface.height], BRIGHT, false));
+        let bright = bright.and_then(|result| result.map_err(|error| errors.push(error)).ok());
+        let picture = bright.as_ref().map_or(surface, |bright| bright);
+        let mut canvas = Canvas::new(picture.clone(), None);
         canvas.clear(painter, drawn.1);
         for turn in &drawn.0 {
             let (Turn::Share(index) | Turn::Draw(index)) = *turn;
@@ -591,6 +638,14 @@ impl Scene {
                 errors.push(format!("\"{}\": {error}", world.objects[index].name));
             }
         }
+        let result = match (bloom, &mut *finish) {
+            (Some(bloom), _) => bloom.draw(&scope, picture, surface),
+            (None, Some(finish)) if bright.is_some() => finish.show(&scope, picture, surface),
+            _ => Ok(()),
+        };
+        let faded = finish.as_mut().map_or(Ok(()), |finish| finish.fade(&scope, surface));
+        errors.extend(result.err().into_iter().chain(faded.err()));
+        drop(bright);
         pool.end_frame();
         self.problems.extend(errors);
     }

@@ -16,6 +16,7 @@ use crate::Result;
 use crate::builtin::Builtin;
 use crate::gpu::{Gpu, Surface};
 use crate::project::{Kind, Project};
+use crate::quality::Quality;
 use crate::scene::value::Value;
 use leave::{Leave, Transition};
 use pace::Pace;
@@ -52,6 +53,7 @@ pub struct Options {
     pub paused: bool,
     /// Whether a video starts again when it is over. Otherwise its last picture stays.
     pub repeat: bool,
+    pub quality: Quality,
 }
 
 #[derive(Clone, Debug, Default)]

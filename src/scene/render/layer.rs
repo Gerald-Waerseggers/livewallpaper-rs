@@ -554,7 +554,8 @@ impl Layer {
             layer_view_projection: placement.view_projection,
             layer_size: self.rectangle,
             color: [red, green, blue, look.alpha],
-            brightness: look.brightness,
+            // Without colors that are brighter than white, Wallpaper Engine does not look at this.
+            brightness: if scope.hdr { look.brightness } else { 1.0 },
             ..Drawn::default()
         };
         let mut turned = false;
@@ -621,7 +622,7 @@ impl Layer {
                 if let Some(written) = self.written.as_ref().filter(|_| number == BACKGROUND) {
                     let [red, green, blue] = written.writing.background_color;
                     drawn.color = [red, green, blue, look.alpha];
-                    drawn.brightness = written.writing.background_brightness;
+                    drawn.brightness = if scope.hdr { written.writing.background_brightness } else { 1.0 };
                 }
                 changed |= part.pass.prepare(scope, &mut drawn, &news);
                 (drawn.color, drawn.brightness) = color;

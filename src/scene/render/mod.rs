@@ -1,5 +1,6 @@
 //! Draws scenes with Direct3D.
 
+pub mod bloom;
 pub mod camera;
 pub mod canvas;
 pub mod chain;
