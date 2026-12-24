@@ -27,6 +27,8 @@ pub struct Library {
     workshops: Vec<PathBuf>,
     /// The user's own folders.
     folders: Vec<PathBuf>,
+    /// The addresses of pages in the internet.
+    pages: Vec<String>,
 }
 
 /// Where a wallpaper comes from.
@@ -60,7 +62,8 @@ impl Library {
         let engine = given.into_iter().chain(installed).find(|folder| folder.join("assets").is_dir());
         let mut workshops: Vec<_> = steam.iter().map(|steam| steam.join("workshop/content").join(APP)).collect();
         workshops.retain(|folder| folder.is_dir());
-        Self { engine, workshops, folders: settings.folders.iter().map(PathBuf::from).collect() }
+        let folders = settings.folders.iter().map(PathBuf::from).collect();
+        Self { engine, workshops, folders, pages: settings.pages.clone() }
     }
 
     /// The files that come with Wallpaper Engine for all scenes.
@@ -75,6 +78,11 @@ impl Library {
         } else {
             Some(PathBuf::from(name)).filter(|path| path.is_absolute() && path.exists())
         }
+    }
+
+    /// Whether a wallpaper can be shown, as far as this can be told without looking into it.
+    pub fn has(&self, name: &str) -> bool {
+        is_page(name) || self.path(name).is_some()
     }
 
     /// The name of a wallpaper that is in a folder or file.
@@ -94,6 +102,10 @@ impl Library {
     /// Reads the description of a wallpaper. For a preset this is the one of the wallpaper that it belongs to, with the
     /// values of the preset.
     pub fn open(&self, name: &str) -> Result<Project> {
+        if is_page(name) {
+            let title = name.split("://").nth(1).unwrap_or(name).trim_end_matches('/').to_owned();
+            return Ok(Project { kind: Kind::Web, title, file: Some(name.into()), audio: true, ..Project::default() });
+        }
         let path = self.path(name).ok_or_else(|| format!("the wallpaper {name} is not there"))?;
         let mut project = Project::of(&path)?;
         if let (None, Some(base)) = (&project.file, project.dependency) {
@@ -144,8 +156,13 @@ impl Library {
         }
         let mut seen = HashSet::new();
         for folder in &self.folders {
-            self.search(folder, DEPTH, &mut seen, &mut items);
+            if folder.is_file() {
+                items.push(self.item(self.name(folder), Origin::Own, folder));
+            } else {
+                self.search(folder, DEPTH, &mut seen, &mut items);
+            }
         }
+        items.extend(self.pages.iter().map(|page| self.item(page.clone(), Origin::Own, Path::new(page))));
         items
     }
 
@@ -195,6 +212,13 @@ pub fn values(project: &Project, settings: &Settings, name: &str) -> Values {
         }
     }
     values
+}
+
+/// Whether a wallpaper is a page in the internet.
+pub fn is_page(name: &str) -> bool {
+    ["https://", "http://"]
+        .iter()
+        .any(|scheme| name.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)))
 }
 
 fn is_number(name: &str) -> bool {
@@ -340,7 +364,8 @@ mod tests {
         write(r"own\notes.txt", "");
         write(r"own\page\project.json", &lake);
         write(r"own\page\index.html", "");
-        let library = Library { engine: None, workshops: vec![root.join("workshop")], folders: vec![root.join("own")] };
+        let (workshops, folders) = (vec![root.join("workshop")], vec![root.join("own")]);
+        let library = Library { workshops, folders, ..Library::default() };
         (root, library)
     }
 

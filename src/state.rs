@@ -4,7 +4,7 @@ use crate::playlist::Position;
 use crate::{Result, settings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// How many wallpapers the list of the last ones has.
 const RECENT: usize = 10;
@@ -17,9 +17,11 @@ pub struct State {
     /// The wallpaper that is being loaded. If this is still there at the next start, the program crashed with it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub loading: String,
-    /// The picture that Windows had before it got one of a wallpaper.
+    /// The pictures that Windows had on the desktop and the lock screen before it got the ones of wallpapers.
     #[serde(skip_serializing_if = "String::is_empty")]
-    pub windows_wallpaper: String,
+    pub old_desktop: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub old_lock_screen: String,
     /// What the user has chosen, with the last one first.
     pub recent: Vec<String>,
     /// What is shown, by the entries in the settings. The one of all displays is called `all`.
@@ -31,6 +33,20 @@ pub struct State {
 
 /// What [`State::shown`] calls the entry of all displays.
 pub const ALL: &str = "all";
+
+/// The folder for everything that the program keeps. Copies with other settings have a folder of their own, next to
+/// the file with the settings.
+pub fn folder(settings: Option<&Path>) -> Option<PathBuf> {
+    match settings {
+        Some(path) if settings::default_path().as_deref() != Some(path) => Some(path.with_extension("data")),
+        _ => Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("livewallpaper-rs")),
+    }
+}
+
+/// The file with the state, inside of that folder.
+pub fn file(settings: Option<&Path>) -> Option<PathBuf> {
+    folder(settings).map(|folder| folder.join("state.toml"))
+}
 
 impl State {
     /// Reads the file. If there is none, or it is damaged, everything starts anew.

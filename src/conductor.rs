@@ -20,6 +20,7 @@ use crate::{Result, log};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::POINT;
 
 /// How long to wait before a wallpaper that does not work is tried again. This gets longer each time.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -60,6 +61,8 @@ pub struct Conductor {
     next_number: u64,
     random: Random,
     folders: Folders,
+    /// Whether it is about the desktop or about something else, such as a screen saver.
+    kind: SpotKind,
 }
 
 /// A place on the screen with what is there.
@@ -106,7 +109,14 @@ struct Choice {
 }
 
 impl Conductor {
-    pub fn new(settings: Settings, state: State, folders: Folders, displays: Vec<Display>, start: Start) -> Self {
+    pub fn new(
+        settings: Settings,
+        state: State,
+        folders: Folders,
+        displays: Vec<Display>,
+        kind: SpotKind,
+        start: Start,
+    ) -> Self {
         let library = Library::find(&settings.library);
         let mut conductor = Self {
             settings: Settings::default(),
@@ -122,6 +132,7 @@ impl Conductor {
             next_number: 0,
             random: Random::default(),
             folders,
+            kind,
         };
         let crashed = std::mem::take(&mut conductor.state.loading);
         conductor.adopt(settings);
@@ -149,6 +160,21 @@ impl Conductor {
         self.displays.iter().map(|display| display.area).collect()
     }
 
+    pub fn displays(&self) -> &[Display] {
+        &self.displays
+    }
+
+    /// The entry of the settings that decides what is shown at a place on the screen.
+    pub fn entry_at(&self, point: POINT) -> Option<&str> {
+        let is_there = |slot: &&Slot| slot.place.spots.iter().any(|spot| spot.area.contains(point));
+        self.slots.iter().find(is_there).map(|slot| slot.place.entry.as_str())
+    }
+
+    /// Whether anything can be seen.
+    pub fn shows_something(&self) -> bool {
+        self.slots.iter().any(|slot| slot.shown.is_some())
+    }
+
     /// What a wallpaper is called.
     pub fn title(&mut self, name: &str) -> String {
         let title = self.project(name).map(|project| project.title.clone()).unwrap_or_default();
@@ -157,9 +183,24 @@ impl Conductor {
 
     /// Takes over other settings.
     pub fn change(&mut self, settings: Settings) {
+        // Whoever changes something about the wallpapers wants to see whether they work now.
+        let old = &self.settings;
+        let is_new = settings.desktop != old.desktop
+            || settings.wallpapers != old.wallpapers
+            || settings.playlists != old.playlists
+            || settings.library != old.library
+            || settings.quality != old.quality;
+        if is_new {
+            self.failures.clear();
+            self.state.problems.clear();
+        }
+        let known: Vec<_> = old.desktop.all_screens().map(|screen| screen.wallpaper.clone()).collect();
+        for screen in settings.desktop.all_screens() {
+            if !screen.wallpaper.is_empty() && screen.playlist.is_empty() && !known.contains(&screen.wallpaper) {
+                self.state.remember(&screen.wallpaper);
+            }
+        }
         self.adopt(settings);
-        self.failures.clear();
-        self.state.problems.clear();
         self.update(Cause::Time);
     }
 
@@ -366,8 +407,7 @@ impl Conductor {
         };
         let (list, now) = (list.clone(), Now::read(&list.daylight));
         let entry = if arrangement.screens.get(entry).is_some_and(|screen| screen.own) { entry } else { "" };
-        let is_usable =
-            |conductor: &Self, name: &str| conductor.library.path(name).is_some() && !conductor.is_failing(name);
+        let is_usable = |conductor: &Self, name: &str| conductor.library.has(name) && !conductor.is_failing(name);
         let (position, is_known) = self.state.position(entry, &screen.playlist);
         let mut position = position.clone();
         let cause = if is_known { cause } else { Cause::Start };
@@ -399,11 +439,10 @@ impl Conductor {
     /// one of the entries.
     fn update_with(&mut self, cause: Cause, special: Option<(&str, Cause)>) {
         self.sweep();
-        let places = |arrangement: &Arrangement| arrangement::places(arrangement, &self.displays, &SpotKind::Desktop);
         // A rule may want something else to be shown, and that can also change which places there are.
         let show = rules::judge(&self.settings, &[], &self.situation).show;
         let arrangement = self.arrangement(show.as_ref());
-        let places = places(&arrangement);
+        let places = arrangement::places(&arrangement, &self.displays, &self.kind);
         let verdict = rules::judge(&self.settings, &places, &self.situation);
         self.arrange(places);
 
@@ -664,7 +703,7 @@ mod tests {
             for_shows.0.borrow_mut().push(format!("{number}: start {name} in {}", order.spots.len()));
             Ok(Box::new(Actor(for_shows.clone(), number)))
         });
-        (Conductor::new(settings, state, Folders::default(), displays, start), script)
+        (Conductor::new(settings, state, Folders::default(), displays, SpotKind::Desktop, start), script)
     }
 
     #[test]

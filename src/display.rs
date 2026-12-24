@@ -8,7 +8,7 @@ use windows::Win32::Devices::Display::{
 };
 use windows::Win32::Foundation::{LUID, POINT, RECT};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Display {
     /// What tells it apart from all others, also after the next start of Windows.
     pub id: String,

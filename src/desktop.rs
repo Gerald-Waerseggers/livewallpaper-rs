@@ -95,6 +95,25 @@ fn room(progman: HWND) -> Option<HWND> {
     found.get()
 }
 
+/// The window that has the icons in it.
+pub fn icons() -> Option<HWND> {
+    let list = |parent: HWND| unsafe {
+        let view = FindWindowExW(Some(parent), None, ICONS, None).ok()?;
+        FindWindowExW(Some(view), None, w!("SysListView32"), None).ok()
+    };
+    let progman = unsafe { FindWindowW(w!("Progman"), None) }.ok();
+    progman.and_then(list).or_else(|| {
+        // The older way has them in one of several windows like this.
+        let mut last = None;
+        loop {
+            last = Some(unsafe { FindWindowExW(None, last, WORKER, None) }.ok()?);
+            if let Some(icons) = last.and_then(list) {
+                return Some(icons);
+            }
+        }
+    })
+}
+
 /// Whether a window belongs to the desktop, so that a click on it is meant for the wallpaper.
 pub fn is_desktop(window: HWND) -> bool {
     let root = unsafe { GetAncestor(window, GA_ROOT) };

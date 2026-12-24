@@ -11,6 +11,7 @@ use crate::Result;
 use crate::audio::Listener;
 use crate::builtin::Builtin;
 use crate::gpu::{Gpu, Pixels, Surface};
+use crate::library::is_page;
 use crate::media::{self, Cover, News, Song, Timeline};
 use crate::picture::Picture;
 use crate::scene::files::parse_json;
@@ -118,7 +119,7 @@ impl Player {
     pub fn open(order: &Order, size: [u32; 2], builtin: &Builtin, stage: &Stage) -> Result<Self> {
         let project = &order.project;
         let file = project.file.as_ref().ok_or("the wallpaper has no page")?;
-        if !file.is_file() {
+        if !file.is_file() && !file.to_str().is_some_and(is_page) {
             return Err(format!("the page {} does not exist", file.display()));
         }
         let description = std::fs::read(project.folder.join("project.json")).ok();
@@ -809,6 +810,9 @@ fn content(stream: &IStream) -> windows::core::Result<Vec<u8>> {
 
 /// The address of a file, such as `file:///C:/My%20pages/index.html`.
 fn address(file: &Path) -> String {
+    if let Some(page) = file.to_str().filter(|name| is_page(name)) {
+        return page.to_owned();
+    }
     let link = link(file);
     // Files on other computers begin with the name of that computer.
     match link.strip_prefix("//") {
@@ -818,7 +822,7 @@ fn address(file: &Path) -> String {
 }
 
 /// The file that an address belongs to.
-fn path_of(address: &str) -> Option<PathBuf> {
+pub fn path_of(address: &str) -> Option<PathBuf> {
     // What comes after the name is for the page and not for the browser.
     let place = address.strip_prefix("file://")?.split(['?', '#']).next()?;
     let mut path = Vec::with_capacity(place.len());
@@ -877,6 +881,7 @@ mod tests {
             assert_eq!(path_of(link).as_deref(), Some(Path::new(file)));
             assert_eq!(path_of(&format!("{link}?a=b#c")).as_deref(), Some(Path::new(file)));
         }
+        assert_eq!(address(Path::new("https://example.com/a?b=c")), "https://example.com/a?b=c");
         assert_eq!(path_of("file:///C%3A/a%2Fb").as_deref(), Some(Path::new("C:/a/b")));
         assert_eq!(
             [path_of("file:///C:/%zz"), path_of("file:///C:/%C3"), path_of("https://a.b/c")],

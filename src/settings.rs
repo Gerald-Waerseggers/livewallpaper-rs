@@ -190,8 +190,11 @@ pub struct Library {
     /// The folder of Wallpaper Engine. If this is empty, the program looks for it by itself.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub wallpaper_engine: String,
-    /// Other folders with wallpapers.
+    /// Other folders with wallpapers, and single files.
     pub folders: Vec<String>,
+    /// The addresses of pages in the internet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<String>,
     pub favorites: Vec<String>,
 }
 
@@ -301,6 +304,7 @@ choices! {
         Wallpaper = "Choose a wallpaper",
         Playlist = "Choose a playlist",
         Profile = "Choose a profile",
+        Quit = "Quit",
     }
 }
 
