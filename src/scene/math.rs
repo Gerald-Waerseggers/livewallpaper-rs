@@ -141,6 +141,12 @@ impl Matrix {
     pub fn origin(&self) -> [f32; 3] {
         [self.0[3][0], self.0[3][1], self.0[3][2]]
     }
+
+    /// The same matrix, but with another origin.
+    pub fn moved_to(mut self, [x, y, z]: [f32; 3]) -> Self {
+        self.0[3] = [x, y, z, 1.0];
+        self
+    }
 }
 
 /// First the left matrix, then the right one.

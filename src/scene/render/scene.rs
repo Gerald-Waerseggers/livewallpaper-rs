@@ -7,6 +7,7 @@ use super::choices::{Choices, Film};
 use super::engine::Frame;
 use super::layer::Layer;
 use super::mouse::{Mouse, Pointer};
+use super::particles::{Dust, pointer_place};
 use super::pass::Painter;
 use super::pipeline::Library;
 use super::pool::Pool;
@@ -20,11 +21,12 @@ use crate::scene::files::Files;
 use crate::scene::material::Model;
 use crate::scene::math::Matrix;
 use crate::scene::object::{Kind, Look, Medium};
+use crate::scene::particles::Around;
 use crate::scene::script::{Scripts, Storage};
 use crate::scene::shader::program::Combos;
 use crate::scene::text::Fonts;
 use crate::scene::value::Value;
-use crate::scene::world::World;
+use crate::scene::world::{Request, World};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -58,6 +60,7 @@ enum Thing {
     /// It has not been needed until now, so that it has not been loaded.
     Waiting,
     Layer(Box<Layer>),
+    Dust(Box<Dust>),
 }
 
 pub struct Scene {
@@ -246,6 +249,16 @@ impl Scene {
                             Thing::Nothing
                         }
                     },
+                    Kind::Particles(_) => match Dust::load(&loader, world, index) {
+                        Ok((dust, more)) => {
+                            problems.extend(more.into_iter().map(|error| format!("particles \"{name}\", {error}")));
+                            Thing::Dust(Box::new(dust))
+                        }
+                        Err(error) => {
+                            problems.push(format!("particles \"{name}\": {error}"));
+                            Thing::Nothing
+                        }
+                    },
                     _ => Thing::Nothing,
                 };
             }
@@ -411,6 +424,35 @@ impl Scene {
             self.load_shown();
             self.write_texts();
         }
+        self.move_particles();
+    }
+
+    /// Lets all systems of particles go on.
+    fn move_particles(&mut self) {
+        let mut counts = HashMap::new();
+        self.world.requests.retain(|request| match request {
+            Request::Emit { object, count } => {
+                *counts.entry(*object).or_default() += *count;
+                false
+            }
+            _ => true,
+        });
+        let Self { frame, world, things, camera, .. } = self;
+        for (index, thing) in things.iter_mut().enumerate() {
+            let Thing::Dust(dust) = thing else { continue };
+            let offset = camera.offset(world, index);
+            let around = Around {
+                time: frame.time,
+                frame_time: frame.frame_time,
+                daytime: frame.daytime,
+                spectrum: &frame.spectrum,
+                pointer: pointer_place(&frame.view_projection, frame.pointer, offset),
+                eye: frame.eye,
+                edges: world.size.map(|[width, height]| [0.0, 0.0, width, height]),
+            };
+            frame.wants_music.set(frame.wants_music.get() || dust.hears_music);
+            dust.advance(&mut world.objects[index], &around, counts.remove(&index).unwrap_or_default());
+        }
     }
 
     /// Writes all texts that changed. Says whether that is all, or some layers have to be loaded again for it.
@@ -460,7 +502,7 @@ impl Scene {
         let mut shared = HashSet::new();
         for &index in self.world.order.iter().filter(|&&index| self.world.objects[index].shown) {
             self.share_first(index, &mut turns, &mut shared, 0);
-            if let Thing::Layer(_) = &self.things[index] {
+            if matches!(self.things[index], Thing::Layer(_) | Thing::Dust(_)) {
                 turns.push(Turn::Draw(index));
             }
         }
@@ -504,6 +546,11 @@ impl Scene {
                 Turn::Draw(index) => (index, true),
             };
             let object = &world.objects[index];
+            if let Thing::Dust(dust) = &mut things[index] {
+                let view_projections = [frame.view_projection, camera.deep];
+                changed |= dust.prepare(&scope, camera.offset(world, index), view_projections, changed);
+                continue;
+            }
             let (Thing::Layer(layer), Some(look)) = (&mut things[index], object.look()) else { continue };
             // What a shared layer looks like has been worked out when the first of the others needed it.
             if let Some(new) = prepared.get(&index) {
@@ -534,13 +581,14 @@ impl Scene {
         canvas.clear(painter, drawn.1);
         for turn in &drawn.0 {
             let (Turn::Share(index) | Turn::Draw(index)) = *turn;
-            let Thing::Layer(layer) = &mut things[index] else { continue };
-            let result = match turn {
-                Turn::Share(_) => layer.share(&scope, &mut canvas),
-                Turn::Draw(_) => layer.draw(&scope, &mut canvas),
+            let result = match (&mut things[index], turn) {
+                (Thing::Layer(layer), Turn::Share(_)) => layer.share(&scope, &mut canvas),
+                (Thing::Layer(layer), Turn::Draw(_)) => layer.draw(&scope, &mut canvas),
+                (Thing::Dust(dust), _) => dust.draw(&scope, &mut canvas),
+                _ => continue,
             };
             if let Err(error) = result {
-                errors.push(format!("layer \"{}\": {error}", world.objects[index].name));
+                errors.push(format!("\"{}\": {error}", world.objects[index].name));
             }
         }
         pool.end_frame();

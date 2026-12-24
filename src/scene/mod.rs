@@ -6,6 +6,7 @@ pub mod material;
 pub mod math;
 pub mod media;
 pub mod object;
+pub mod particles;
 pub mod pkg;
 pub mod reader;
 pub mod render;

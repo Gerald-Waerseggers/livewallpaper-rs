@@ -652,7 +652,7 @@ pub struct Particles {
 }
 
 /// What a scene changes about a system of particles.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Instance {
     pub alpha: f32,
     pub size: f32,
@@ -694,8 +694,13 @@ impl Instance {
             "lifetime" => &mut self.lifetime,
             "rate" => &mut self.rate,
             "brightness" => &mut self.brightness,
-            "colorn" | "color" => {
+            "colorn" => {
                 self.color = Some(value.as_floats());
+                return true;
+            }
+            // Older files count from 0 to 255.
+            "color" => {
+                self.color = Some(value.as_floats().map(|part: f32| part / 255.0));
                 return true;
             }
             _ => {
@@ -723,7 +728,8 @@ impl Instance {
             "lifetime" => self.lifetime.value(),
             "rate" => self.rate.value(),
             "brightness" => self.brightness.value(),
-            "colorn" | "color" => self.color.unwrap_or([1.0; 3]).value(),
+            "colorn" => self.color.unwrap_or([1.0; 3]).value(),
+            "color" => self.color.unwrap_or([1.0; 3]).map(|part| part * 255.0).value(),
             _ => {
                 let (points, index) = match name.strip_prefix("controlpointangle") {
                     Some(index) => (&self.point_angles, index),

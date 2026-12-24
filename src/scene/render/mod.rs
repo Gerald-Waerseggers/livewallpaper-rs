@@ -7,6 +7,7 @@ pub mod choices;
 pub mod engine;
 pub mod layer;
 pub mod mouse;
+pub mod particles;
 pub mod pass;
 pub mod pipeline;
 pub mod pool;

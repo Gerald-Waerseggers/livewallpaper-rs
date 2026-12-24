@@ -384,7 +384,8 @@ impl Drawn<'_> {
                 let (near, far) = (frame.near, frame.far);
                 put(&[near * far, near - far, far, near]);
             }
-            Engine::NearFade => put(&[0.0, 1.0, 0.0, 0.0]),
+            // Particles fade away within one unit from the camera. Flat scenes have the same distance everywhere.
+            Engine::NearFade => put(&[0.0, 0.0, 0.0, 1.0]),
             Engine::Bones => {
                 for (index, bone) in self.bones.iter().take(constant.elements).enumerate() {
                     let place = Constant { offset: constant.offset + index * 48, elements: 0, ..constant.clone() };
