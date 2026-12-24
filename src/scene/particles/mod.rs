@@ -13,11 +13,11 @@ pub mod motion;
 pub mod noise;
 
 use crate::audio::Spectrum;
+use crate::random::Random;
 use crate::scene::math::Matrix;
 use birth::Source;
 use file::{AT_POINTER, Child, Definition, FROM_PARENT, PLACED_IN_WORLD, Triple, UNCHANGED, When};
 use motion::Place;
-use noise::Random;
 use std::cell::LazyCell;
 use std::rc::Rc;
 

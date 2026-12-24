@@ -364,7 +364,7 @@ impl Scene {
     /// Listens to the music as long as shaders or scripts want to know about it.
     fn follow_music(&mut self, seconds: f32) {
         let scripts = self.scripts.as_ref().is_some_and(Scripts::takes_music);
-        if self.frame.wants_music.replace(false) || scripts {
+        if (self.frame.wants_music.replace(false) || scripts) && self.builtin.listens {
             self.unheard = 0.0;
             self.frame.spectrum = self.music.get_or_insert_default().listen(seconds);
         } else if self.music.is_some() {

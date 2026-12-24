@@ -4,9 +4,10 @@ use super::file::{
     Around as Circle, Between, Emitter, Music, Offset, Range, Shape, Start, Triple, TurbulentVelocity, When, from_hsv,
 };
 use super::motion::{Place, axes, turn_around};
-use super::noise::{Random, layers, line, space};
+use super::noise::{layers, line, space};
 use super::{Around, Particle, Point, System};
 use crate::audio::Spectrum;
+use crate::random::Random;
 use crate::scene::math::{add, cross, dot, length, mix, normalize, subtract, times};
 use std::f32::consts::{PI, TAU};
 

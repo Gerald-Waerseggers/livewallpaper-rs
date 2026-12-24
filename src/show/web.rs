@@ -73,6 +73,8 @@ pub struct Player {
     on_desktop: bool,
     /// How often in a second the browser draws at most.
     speed: f64,
+    /// Whether the page may know about the music.
+    listens: bool,
     listener: Option<Listener>,
     media: Option<media::Listener>,
     /// What is shown for songs that have no picture.
@@ -141,6 +143,7 @@ impl Player {
             pointer: Pointer::default(),
             on_desktop: order.spots.iter().any(|spot| spot.kind == SpotKind::Desktop),
             speed: order.options.fps,
+            listens: builtin.listens,
             listener: None,
             media: None,
             no_cover: order.folders.assets.join(NO_COVER),
@@ -265,8 +268,14 @@ impl Player {
         if self.unheard < 0.03 {
             return;
         }
-        let bands = self.listener.get_or_insert_default().listen(self.unheard).bands64;
-        self.unheard = 0.0;
+        let unheard = std::mem::take(&mut self.unheard);
+        let bands = if self.listens {
+            self.listener.get_or_insert_default().listen(unheard).bands64
+        } else if self.listener.take().is_some() {
+            [[0.0; 64]; 2]
+        } else {
+            return;
+        };
         let mut message = String::with_capacity(1024);
         message.push_str("{\"audio\":[");
         for (index, loudness) in bands.iter().flatten().enumerate() {
@@ -364,6 +373,7 @@ impl super::Player for Player {
     fn set(&mut self, changed: &BTreeMap<String, Value>, builtin: &Builtin) -> Result<()> {
         self.change(changed);
         self.tell("filter", filter(builtin));
+        self.listens = builtin.listens;
         Ok(())
     }
 

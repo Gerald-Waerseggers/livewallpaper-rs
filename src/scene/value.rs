@@ -1,6 +1,8 @@
 //! The values in a scene file, and what can change them while the scene runs.
 
 use super::animation::Animation;
+use serde::de::{Deserialize, Deserializer, Error, SeqAccess, Visitor};
+use serde::ser::{Serialize, Serializer};
 use serde_json::Value as Json;
 
 /// Up to four numbers, such as a place or a color.
@@ -134,6 +136,66 @@ impl Value {
     }
 }
 
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::None => to.serialize_none(),
+            Self::Bool(value) => to.serialize_bool(*value),
+            Self::Number(value) if value.fract() == 0.0 && value.abs() < 1e15 => to.serialize_i64(*value as i64),
+            Self::Number(value) => to.serialize_f64(*value),
+            // As numbers with more digits they would not look like the ones that somebody wrote.
+            Self::Vector(vector) => to.collect_seq(
+                vector.parts[..vector.count].iter().map(|part| part.to_string().parse::<f64>().unwrap_or_default()),
+            ),
+            Self::Text(text) => to.serialize_str(text),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Reader;
+        impl<'de> Visitor<'de> for Reader {
+            type Value = Value;
+
+            fn expecting(&self, to: &mut std::fmt::Formatter) -> std::fmt::Result {
+                to.write_str("true, false, a number, a text, or a list of up to four numbers")
+            }
+
+            fn visit_bool<E: Error>(self, value: bool) -> Result<Value, E> {
+                Ok(Value::Bool(value))
+            }
+
+            fn visit_i64<E: Error>(self, value: i64) -> Result<Value, E> {
+                Ok(Value::Number(value as f64))
+            }
+
+            fn visit_u64<E: Error>(self, value: u64) -> Result<Value, E> {
+                Ok(Value::Number(value as f64))
+            }
+
+            fn visit_f64<E: Error>(self, value: f64) -> Result<Value, E> {
+                Ok(Value::Number(value))
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<Value, E> {
+                Ok(Value::Text(value.to_owned()))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Value, A::Error> {
+                let mut vector = Vector::default();
+                while let Some(part) = list.next_element()? {
+                    let place = vector.parts.get_mut(vector.count);
+                    *place.ok_or_else(|| A::Error::invalid_length(5, &self))? = part;
+                    vector.count += 1;
+                }
+                Ok(Value::Vector(vector))
+            }
+        }
+        from.deserialize_any(Reader)
+    }
+}
+
 /// A value in a scene file. Next to the value itself there can be things that change it.
 #[derive(Clone, Debug, Default)]
 pub struct Setting {
@@ -213,6 +275,21 @@ mod tests {
         assert_eq!(Value::Text(" 7.5 ".to_owned()).as_number(), 7.5);
         assert!(!Value::Text("false".to_owned()).as_bool() && Value::Bool(true).as_number() == 1.0);
         assert!(Vector::parse("1 2 3 4 5").is_none() && Vector::parse("clock").is_none());
+    }
+
+    #[test]
+    fn can_be_kept_in_files() {
+        let values = std::collections::BTreeMap::from([
+            ("a".to_owned(), Value::Bool(true)),
+            ("b".to_owned(), Value::Number(3.0)),
+            ("c".to_owned(), Value::Number(0.25)),
+            ("d".to_owned(), Value::vector([0.92, 0.0, 1.0])),
+            ("e".to_owned(), Value::Text("1".to_owned())),
+        ]);
+        let text = toml::to_string(&values).unwrap();
+        assert_eq!(text, "a = true\nb = 3\nc = 0.25\nd = [0.92, 0.0, 1.0]\ne = \"1\"\n");
+        assert_eq!(toml::from_str::<std::collections::BTreeMap<String, Value>>(&text).unwrap(), values);
+        assert!(toml::from_str::<std::collections::BTreeMap<String, Value>>("a = [1, 2, 3, 4, 5]").is_err());
     }
 
     #[test]

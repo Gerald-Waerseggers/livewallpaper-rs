@@ -10,6 +10,7 @@ use super::stage::Stage;
 use crate::Result;
 use crate::filter::Filter;
 use crate::gpu::{Gpu, Surface, made, unbind};
+use crate::random::Random;
 use crate::scene::render::texture::Texture;
 use crate::scene::shader::compile::compile;
 use crate::scene::shader::translate::Stage as Kind;
@@ -17,7 +18,6 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D::{D3D11_PRIMITIVE_TOPOLOGY_POINTLIST, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::System::Performance::QueryPerformanceCounter;
 use windows::core::s;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -201,9 +201,7 @@ impl Shader {
         let geometry = if effect == BRICKS { Some(load(Kind::Geometry, "geom")?) } else { None };
         let pixel = load(Kind::Pixel, "frag")?;
         let aspect = width as f32 / height as f32;
-        let mut now = 0;
-        _ = unsafe { QueryPerformanceCounter(&mut now) };
-        let mut chance = Chance(now as u64);
+        let mut chance = Random::default();
         let vertices = match effect {
             // The geometry shader makes all bricks out of one point.
             BRICKS => vec![Vertex::flat(0.0, 0.0)],
@@ -268,7 +266,7 @@ impl Shader {
                 blending: made(|state| device.CreateBlendState(&blending, Some(state)))?,
                 culling: made(|state| device.CreateRasterizerState(&culling, Some(state)))?,
                 textures: [texture("noise.tex"), texture("clouds_256.tex")],
-                chance: [chance.next(), chance.next(), chance.next()],
+                chance: [chance.part(), chance.part(), chance.part()],
             })
         };
         create().map_err(failed)
@@ -337,18 +335,6 @@ fn bytes<T: Copy>(values: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
 }
 
-/// Random numbers from 0 to 1. This is SplitMix64.
-struct Chance(u64);
-
-impl Chance {
-    fn next(&mut self) -> f32 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d049bb133111eb);
-        ((mixed ^ (mixed >> 31)) >> 40) as f32 / (1 << 24) as f32
-    }
-}
-
 impl Vertex {
     /// A corner of a flat picture, with places from -1 to 1.
     fn flat(x: f32, y: f32) -> Self {
@@ -358,7 +344,7 @@ impl Vertex {
 }
 
 /// Breaks a pane of glass into pieces. Each piece is everything that is nearer to its center than to any other.
-fn shards(aspect: f32, chance: &mut Chance) -> Vec<Vertex> {
+fn shards(aspect: f32, chance: &mut Random) -> Vec<Vertex> {
     const ACROSS: usize = 11;
     const DOWN: usize = 7;
     /// How thick the glass is.
@@ -366,8 +352,8 @@ fn shards(aspect: f32, chance: &mut Chance) -> Vec<Vertex> {
     let centers: Vec<[f32; 2]> = (0..ACROSS * DOWN)
         .map(|index| {
             let (x, y) = ((index % ACROSS) as f32, (index / ACROSS) as f32);
-            let x = (x + 0.1 + 0.8 * chance.next()) / ACROSS as f32;
-            let y = (y + 0.1 + 0.8 * chance.next()) / DOWN as f32;
+            let x = (x + 0.1 + 0.8 * chance.part()) / ACROSS as f32;
+            let y = (y + 0.1 + 0.8 * chance.part()) / DOWN as f32;
             [(x * 2.0 - 1.0) * aspect, y * 2.0 - 1.0]
         })
         .collect();
@@ -427,7 +413,7 @@ mod tests {
     #[test]
     fn breaks_glass_without_gaps() {
         let aspect = 1.6;
-        let vertices = shards(aspect, &mut Chance(7));
+        let vertices = shards(aspect, &mut Random::new(7));
         let front = vertices.chunks(3).filter(|corners| corners.iter().all(|corner| corner.normal[2] == 1.0));
         let area = |corners: &[Vertex]| {
             let [a, b, c] = [0, 1, 2].map(|index| corners[index].position);
@@ -435,13 +421,5 @@ mod tests {
         };
         let sum: f32 = front.map(area).sum();
         assert!((sum - 4.0 * aspect).abs() < 0.001, "{sum}");
-    }
-
-    #[test]
-    fn gives_random_numbers() {
-        let mut chance = Chance(1);
-        let numbers: Vec<_> = (0..1000).map(|_| chance.next()).collect();
-        let mean = numbers.iter().sum::<f32>() / 1000.0;
-        assert!((0.45..0.55).contains(&mean) && numbers.iter().all(|number| (0.0..1.0).contains(number)));
     }
 }

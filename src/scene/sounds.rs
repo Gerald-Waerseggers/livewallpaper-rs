@@ -7,8 +7,8 @@
 use super::files::Files;
 use super::math::{Matrix, dot, length};
 use super::object::{Kind, Sound as Description};
-use super::particles::noise::Random;
 use super::world::World;
+use crate::random::Random;
 use crate::sound::{Sound, Speaker};
 use std::collections::HashMap;
 use std::rc::Rc;

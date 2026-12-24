@@ -188,6 +188,11 @@ fn values(json: Option<&Map<String, Json>>) -> BTreeMap<String, Value> {
 }
 
 impl Property {
+    pub fn new(name: &str, text: &str, control: Control, default: Value, condition: &str) -> Self {
+        let (name, text, condition) = (name.to_owned(), text.to_owned(), condition.to_owned());
+        Self { name, text, control, default, condition, order: 0 }
+    }
+
     fn read(name: &str, json: &Json) -> Self {
         let number = |name: &str, other: f64| Value::from_json(&json[name]).number().unwrap_or(other);
         let kind = json["type"].as_str().unwrap_or_default().to_ascii_lowercase();

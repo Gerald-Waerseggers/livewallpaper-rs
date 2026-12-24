@@ -3,6 +3,7 @@
 //!
 //! Their names and numbers are the ones of Wallpaper Engine, so that settings can be taken over from there.
 
+use crate::project::{Control, Kind, Project, Property};
 use crate::scene::value::Value;
 use std::collections::BTreeMap;
 
@@ -16,6 +17,8 @@ pub struct Builtin {
     pub volume: f32,
     /// Whether the wallpaper follows the mouse.
     pub parallax: bool,
+    /// Whether it may react to what the computer plays.
+    pub listens: bool,
     /// The color of the bars around a wallpaper that does not fill the screen.
     pub bars: [f32; 3],
     pub colors: Colors,
@@ -56,6 +59,86 @@ pub enum Way {
     Center,
     /// The same with a place and a size that the user chooses.
     Free,
+}
+
+/// The tables that come with Wallpaper Engine, in the order in which it lists them, and what it calls them.
+const FILTERS: [(&str, &str); 25] = [
+    ("k23_b", "Vibrant Contrast"),
+    ("lutx32_adventure", "Vibrant Darkness"),
+    ("lutx32_coloration", "Color Boost"),
+    ("simple_film", "Shadow Boost"),
+    ("lutx32_bluenavy", "Moon Light"),
+    ("80s_post-apocalyptic_action", "Late Night"),
+    ("desert_4", "Desert"),
+    ("desperado", "Midday Sun"),
+    ("lutx32_dusk", "Sunrise"),
+    ("lutx32_honeyb", "Honey"),
+    ("lutx32_sandyskyd", "Autumn"),
+    ("lutx32_slate", "Sepia Modern"),
+    ("lutx32_westernf", "Western"),
+    ("setting_sun", "Sunset"),
+    ("tower", "Color Crush"),
+    ("lutx32_amber", "Amber"),
+    ("aliens_2", "Toxic Green"),
+    ("lutx32_daisy", "Daisy"),
+    ("lutx32_emeraldd", "Emerald"),
+    ("lutx32_ferne", "Overcast"),
+    ("lutx32_backsea", "Blueshift"),
+    ("lutx32_beach", "Beach"),
+    ("lutx32_studio", "Studio Lighting"),
+    ("sharp_wasteland", "Wasteland"),
+    ("gamebob_2", "Retro Handheld"),
+];
+
+/// The settings of this kind that can be used with a wallpaper.
+pub fn properties(project: &Project) -> Vec<Property> {
+    let kind = project.kind;
+    let number = |min, max| Control::Slider { min, max, step: 1.0, precision: 0 };
+    let choice = |choices: &[(&str, &str)]| {
+        Control::Choice(choices.iter().map(|(label, value)| ((*label).to_owned(), (*value).to_owned())).collect())
+    };
+    let percent = |name, text, max, default, condition| {
+        Property::new(name, text, number(0.0, max), Value::Number(default), condition)
+    };
+    let check = |name, text, default| Property::new(name, text, Control::Check, Value::Bool(default), "");
+    let mut all = Vec::new();
+    if !project.properties.iter().any(|property| property.name == "schemecolor") {
+        all.push(Property::new("schemecolor", "Scheme color", Control::Color, Value::vector([0.0; 3]), ""));
+    }
+    if matches!(kind, Kind::Scene | Kind::Video) {
+        all.push(Property::new("rate", "Playback rate", number(10.0, 200.0), Value::Number(100.0), ""));
+    }
+    if kind != Kind::Picture {
+        all.push(percent("volume", "Volume", 100.0, 50.0, ""));
+    }
+    if project.audio {
+        all.push(check("audioprocessing", "React to sound", true));
+    }
+    if kind == Kind::Scene {
+        all.push(check("cameraparallax", "Follow the mouse", true));
+    }
+    if kind != Kind::Web {
+        let ways = [("Cover", "0"), ("Show all of it", "1"), ("Stretch", "2"), ("Center", "3"), ("Free", "4")];
+        all.push(Property::new("alignment", "Alignment", choice(&ways), Value::Text("0".to_owned()), ""));
+        let (placed, free) = ("alignment.value == 3 || alignment.value == 4", "alignment.value == 4");
+        let cut = "alignment.value == 0 || alignment.value == 1";
+        all.push(percent("alignmentposition", "Position", 100.0, 50.0, cut));
+        all.push(percent("alignmentx", "Horizontal", 100.0, 50.0, placed));
+        all.push(percent("alignmenty", "Vertical", 100.0, 50.0, placed));
+        all.push(percent("alignmentz", "Zoom", 200.0, 100.0, free));
+    }
+    all.push(check("alignmentfliph", "Flip", false));
+    all.push(check("wec_e", "Change the colors", false));
+    let colors =
+        [("wec_brs", "Brightness"), ("wec_con", "Contrast"), ("wec_sa", "Saturation"), ("wec_hue", "Hue shift")];
+    all.extend(colors.map(|(name, text)| percent(name, text, 100.0, 50.0, "wec_e.value")));
+    if kind != Kind::Web {
+        let mut filters = vec![("None", "")];
+        filters.extend(FILTERS.map(|(name, label)| (label, name)));
+        all.push(Property::new("wcc_v", "Image filter", choice(&filters), Value::Text(String::new()), ""));
+        all.push(percent("wcc_amt", "Filter strength", 100.0, 100.0, "wcc_v.value != ''"));
+    }
+    all
 }
 
 impl Default for Builtin {
@@ -100,6 +183,7 @@ impl Builtin {
             rate: part("rate", 100.0).max(0.0),
             volume: part("volume", 50.0).clamp(0.0, 1.0),
             parallax: switch("cameraparallax", true),
+            listens: switch("audioprocessing", true),
             bars: properties.get("schemecolor").map_or([0.0; 3], Value::as_floats),
             colors: Colors {
                 params: if changed { params } else { Colors::default().params },
@@ -199,6 +283,25 @@ mod tests {
         assert_eq!(edges(Way::Free, 0.0, FILM, [1000.0, 500.0]), [500.0, 250.0, 1500.0, 750.0]);
         let near = Fit { way: Way::Free, zoom: 1.5, ..Fit::default() }.edges(FILM, [1000.0, 500.0]);
         assert!((near[2] - near[0] - 62.5).abs() < 0.1, "{near:?}");
+    }
+
+    #[test]
+    fn offers_what_it_reads() {
+        for kind in [Kind::Scene, Kind::Video, Kind::Web, Kind::Picture] {
+            let all = properties(&Project { kind, audio: true, ..Project::default() });
+            let mut values: BTreeMap<_, _> =
+                all.iter().map(|property| (property.name.clone(), property.default.clone())).collect();
+            assert_eq!(Builtin::read(&values), Builtin::default());
+            assert!(all.iter().all(|property| property.convert(&property.default) == property.default));
+            // Without this the strength of the filter is of no use.
+            let strength = all.iter().find(|property| property.name == "wcc_amt");
+            assert_eq!(strength.is_some(), kind != Kind::Web);
+            if let Some(strength) = strength {
+                assert!(!strength.applies(&values));
+                values.insert("wcc_v".to_owned(), Value::Text("tower".to_owned()));
+                assert!(strength.applies(&values) && !Builtin::read(&values).colors.is_neutral());
+            }
+        }
     }
 
     #[test]

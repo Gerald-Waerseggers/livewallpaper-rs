@@ -11,6 +11,7 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std", "saf
 rquickjs = { version = "0.15", default-features = false, features = ["std", "loader"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "1"
 webview2-com = "0.39"
 windows-core = "0.62"
 windows-numerics = "0.3"
@@ -45,10 +46,12 @@ features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Performance",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
@@ -58,9 +61,6 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
-
-[dev-dependencies]
-windows = { version = "0.62", features = ["Win32_System_Diagnostics_ToolHelp"] }
 
 [build-dependencies]
 embed-resource = "3"

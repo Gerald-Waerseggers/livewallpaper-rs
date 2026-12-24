@@ -71,10 +71,12 @@ pub enum Command {
     Set(BTreeMap<String, Value>),
     Pause(bool),
     Mute(bool),
+    /// Whether a video starts again when it is over.
+    Repeat(bool),
     Fps(f64),
     /// Makes room for the next wallpaper, which is behind this one already.
     Leave(Transition),
-    /// Saves the picture that is shown.
+    /// Saves the picture that is shown, and tells when that is done.
     Save(PathBuf),
     Stop,
 }
@@ -90,6 +92,8 @@ pub enum News {
     Problem(String),
     /// A video came to its end.
     Finished,
+    /// A picture was saved.
+    Saved(PathBuf),
     /// The user closed the window.
     Closed,
 }
@@ -107,6 +111,9 @@ pub trait Player {
 
     /// How many pictures in a second there should be at most, for players that draw by themselves.
     fn set_speed(&mut self, _fps: f64) {}
+
+    /// Whether it starts again when it is over, for players that have an end.
+    fn repeat(&mut self, _repeat: bool) {}
 
     /// Stops everything that goes on by itself, such as sound, or starts it again.
     fn pause(&mut self, _paused: bool) {}
@@ -267,6 +274,7 @@ fn run(mut order: Order, commands: &Receiver<Command>, bell: &Arc<Bell>, tell: &
                     order.options.muted = muted;
                     player.set_volume(volume(&builtin, muted));
                 }
+                Command::Repeat(repeat) => player.repeat(repeat),
                 Command::Fps(fps) => {
                     pace.set_speed(fps, order.refresh);
                     player.set_speed(fps);
@@ -284,8 +292,9 @@ fn run(mut order: Order, commands: &Receiver<Command>, bell: &Arc<Bell>, tell: &
                 }
                 Command::Save(file) => {
                     let (gpu, picture) = player.picture()?;
-                    if let Err(error) = save(&gpu, &picture, &file) {
-                        tell(News::Problem(error));
+                    match save(&gpu, &picture, &file) {
+                        Ok(()) => tell(News::Saved(file)),
+                        Err(error) => tell(News::Problem(error)),
                     }
                 }
                 Command::Stop => return Ok(()),

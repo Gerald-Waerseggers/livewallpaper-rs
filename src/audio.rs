@@ -141,21 +141,28 @@ impl Listener {
 /// How loud some programs are at the moment, from 0 to 1. `is_meant` gets the number of each process that plays something.
 /// The thread has to use COM.
 pub fn loudness(is_meant: impl Fn(u32) -> bool) -> f32 {
+    let meant = players().into_iter().filter(|(process, _)| is_meant(*process));
+    meant.map(|(_, loudness)| loudness).fold(0.0, f32::max)
+}
+
+/// The programs that play something, and how loud they are at the moment.
+pub fn players() -> Vec<(u32, f32)> {
     let measure = || unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let devices = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        let mut loudest = 0.0_f32;
+        let mut players = Vec::new();
         for device in 0..devices.GetCount()? {
             let manager: IAudioSessionManager2 = devices.Item(device)?.Activate(CLSCTX_ALL, None)?;
             let sessions = manager.GetSessionEnumerator()?;
             for session in 0..sessions.GetCount()? {
                 let session: IAudioSessionControl2 = sessions.GetSession(session)?.cast()?;
-                if session.GetState()? == AudioSessionStateActive && is_meant(session.GetProcessId()?) {
-                    loudest = loudest.max(session.cast::<IAudioMeterInformation>()?.GetPeakValue()?);
+                if session.GetState()? == AudioSessionStateActive {
+                    let loudness = session.cast::<IAudioMeterInformation>()?.GetPeakValue()?;
+                    players.push((session.GetProcessId()?, loudness));
                 }
             }
         }
-        Ok::<_, windows::core::Error>(loudest)
+        Ok::<_, windows::core::Error>(players)
     };
     measure().unwrap_or_default()
 }

@@ -98,6 +98,7 @@ dependencies = [
  "rquickjs",
  "serde",
  "serde_json",
+ "toml",
  "webview2-com",
  "windows",
  "windows-core",

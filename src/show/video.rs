@@ -29,6 +29,8 @@ pub struct Player {
     stale: bool,
     ready: bool,
     finished: bool,
+    /// Whether the video stands still at its end.
+    over: bool,
 }
 
 impl Player {
@@ -53,6 +55,7 @@ impl Player {
             stale: false,
             ready: false,
             finished: false,
+            over: false,
         })
     }
 
@@ -107,7 +110,7 @@ impl super::Player for Player {
                     self.video.play();
                 }
                 Event::Ready => {}
-                Event::Finished => self.finished = true,
+                Event::Finished => (self.finished, self.over) = (true, true),
                 Event::Failed(error) => return Err(error),
             }
         }
@@ -134,8 +137,19 @@ impl super::Player for Player {
         self.video.set_volume(volume);
     }
 
+    fn repeat(&mut self, repeat: bool) {
+        self.video.repeat(repeat);
+        if repeat && std::mem::take(&mut self.over) {
+            self.video.play();
+        }
+    }
+
     fn pause(&mut self, paused: bool) {
-        if paused { self.video.pause() } else { self.video.play() }
+        if paused {
+            self.video.pause();
+        } else if !self.over {
+            self.video.play();
+        }
     }
 
     fn is_ready(&self) -> bool {
